@@ -1,2 +1,9 @@
-# P2P-CASP-Computer-Networking-Project
-Group submission for the CSE361: Computer Networking Project
+Group __ submission for the CSE361: Computer Networking Project
+
+# Instructions
+
+  1:
+  2:
+  3:
+  4:
+  
