@@ -1,5 +1,6 @@
 import socket
 import time
+import sys
 
 from protocol import (
     create_packet,
@@ -12,8 +13,10 @@ SERVER_IP = "127.0.0.1"
 SERVER_PORT = 5000
 
 SERVER_ADDRESS = (SERVER_IP, SERVER_PORT)
-
-MY_PEER_ID = 1
+try:
+    MY_PEER_ID = int(sys.argv[1])
+except IndexError:
+    MY_PEER_ID = 1
 
 BUFFER_SIZE = 2048
 TIMEOUT = 5
@@ -58,7 +61,7 @@ def send_init():
 
 # Data Exchange
 def send_data():
-    print("Client: Sending DATA...")
+    print("CLIENT: Sending DATA...")
 
     message = "Hello! this is phase 1"
 
@@ -68,7 +71,6 @@ def send_data():
         sequence_num = 2,
         peer_id = MY_PEER_ID,
         payload = message.encode("utf-8")
-    
     )
 
     # Sending Packet to Server
