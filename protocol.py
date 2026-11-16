@@ -19,10 +19,13 @@ CHUNK_BITMAP = 3
 CHUNK_REQ = 4
 CHUNK_DATA = 5
 MAP_COMPLETE = 6
+MANIFEST_REQ = 7
+MANIFEST_DATA = 8
 
 VALID_MESSAGE_TYPES = {
     INIT, PEER_LIST, PEER_HEARTBEAT,
-    CHUNK_BITMAP, CHUNK_REQ, CHUNK_DATA, MAP_COMPLETE
+    CHUNK_BITMAP, CHUNK_REQ, CHUNK_DATA, MAP_COMPLETE,
+    MANIFEST_REQ, MANIFEST_DATA
 }
 
 # Flags
@@ -30,7 +33,7 @@ ACK = 0x01
 RETRANSMIT = 0x02
 
 MAX_PAYLOAD_SIZE = 1200
-MAX_TTL_MS = 500 
+#MAX_TTL_MS = 500
 
 
 # Creating Packet
@@ -47,7 +50,7 @@ def create_packet(message_type, sequence_num, peer_id, payload = b"", flags = 0,
     if not (0 <= chunk_id <= 0xFF):
         raise ValueError("ERROR: Invalid Chunk ID!!")
 
-    if flags & ~(ACK | RETRANSMIT):
+    if flags & ~(0x0 | ACK | RETRANSMIT):
         raise ValueError("ERROR: Invalid Flag!!")
 
     if not isinstance(payload, bytes):
@@ -119,8 +122,8 @@ def parse_packet(packet):
     current_time_ms = int(time.time() * 1000) & 0xFFFF
     packet_age = (current_time_ms - timestamp_ms) & 0xFFFF
 
-    if packet_age > MAX_TTL_MS:
-        raise ValueError("ERROR: Packet is Expired")
+    # if packet_age > MAX_TTL_MS:
+    #     raise ValueError("ERROR: Packet is Expired")
 
     return (
         message_type,
@@ -131,8 +134,3 @@ def parse_packet(packet):
         chunk_id,
         timestamp_ms
     )
-
-
-
-
-    

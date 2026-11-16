@@ -2,6 +2,7 @@ import subprocess
 import sys
 import time
 import logging
+from pathlib import Path
 
 logging.basicConfig(
     filename="app.log",
@@ -12,15 +13,19 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 
-server = subprocess.Popen([sys.executable, "../server.py"])
+max_clients = 4
+
+script_dir = Path(__file__).parent.parent
+
+server = subprocess.Popen([sys.executable, script_dir / "server.py"])
 clients = []
 
-time.sleep(0.5)
+time.sleep(0.25)
 
 try:
     clients = [
-        subprocess.Popen([sys.executable, "../client.py", str(peer_id)])
-        for peer_id in range(1, 5)
+        subprocess.Popen([sys.executable, script_dir / "client.py", str(peer_id), str(5000 + peer_id)])
+        for peer_id in range(1, max_clients + 1)
     ]
     start_time = time.time()
     for client in clients:
@@ -34,6 +39,6 @@ finally:
 
     elapsed = time.time() - start_time
     print(f"Completion Time: {(10**3)*elapsed:.3f}ms")
-    logging.info(f"Completion Time: {(10**3)*elapsed:.5f}ms")
+    logging.info(f"Client Count: {max_clients} - Completion Time: {(10**3)*elapsed:.5f}ms")
     server.terminate()
     server.wait()
