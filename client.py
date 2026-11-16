@@ -45,14 +45,14 @@ except IndexError:
 EXPECTED_PEERS = 4   # Number of clients in the system
 BUFFER_SIZE = 2048   #
 
-HEARTBEAT_INTERVAL = 3  # Send heartbeat to peers every 3 seconds
-PEER_TIMEOUT = 10 # Consider a peer as inactive if no heartbeat received for 10 seconds
+HEARTBEAT_INTERVAL = 5  # Send heartbeat to peers every 5 seconds
+PEER_TIMEOUT = 15 # Consider a peer as inactive if no heartbeat received for 15 seconds
 
 BITMAP_INTERVAL = 2  # Advertise locally available chunks every 2 seconds using CHUNK_BITMAP
 PEER_REFRESH_INTERVAL = 2  # Contact the server every 2 seconds to refresh the peer list using INIT
 COMPLETE_INTERVAL = 2 # Announce MAP_COMPLETE every 2 seconds after finishing the map.
 
-REQUEST_TIMEOUT = 3  # If a requested chunk doesn't arrive within 3 seconds, consider that request timed out.
+REQUEST_TIMEOUT = 5  # If a requested chunk doesn't arrive within 5 seconds, consider that request timed out.
 MAX_PENDING_REQUESTS = 8 # Allow at most 8 outstanding chunk requests simultaneously.
 
 CHUNK_DIRECTORY = Path(__file__).parent
@@ -78,6 +78,8 @@ COMPLETED_PEERS = set() # Tracks peers that finished downloading.   {Peers that 
 LAST_SEEN = {} # Stores the last time we received a heartbeat from each peer. 
 INACTIVE_PEERS = set() # Stores peers that haven't sent a heartbeat within PEER_TIMEOUT.
 pending_init_sequences = {} # Stores sequence numbers of INIT messages sent to the server when refreshing the peer list.
+
+SERVER_RETRY_AFTER = {}
 
 # Sequence number
 sequence_num = 0
@@ -296,38 +298,61 @@ def update_peer_bitmap(peer_id, payload):
 
 
 def send_peer_bitmap():
-
     if MANIFEST is None:
         return
 
     bitmap = create_bitmap()
 
-    for peer_address in PEERS.values():
+    for peer_id, peer_address in PEERS.items():
+        if peer_id == MY_PEER_ID:
+            continue
 
-        send_packet(
-            message_type=CHUNK_BITMAP,
-            address=peer_address,
-            sequence=get_sequence_num(),
-            payload=bitmap
-        )
+        try:
+            send_packet(
+                message_type=CHUNK_BITMAP,
+                address=peer_address,
+                sequence=get_sequence_num(),
+                payload=bitmap
+            )
+        except OSError as error:
+            print(
+                f"CLIENT {MY_PEER_ID}: "
+                f"Could not send bitmap to Peer {peer_id}: {error}"
+            )
 
 
 # Heartbeats 
 # Peer sending heartbeat to all pears
 def send_heartbeat():
-    for address in PEERS.values():
-        send_packet(
-            message_type=PEER_HEARTBEAT,
-            address=address,
-            sequence=get_sequence_num()
-        )
+    for peer_id, address in PEERS.items():
+        if peer_id == MY_PEER_ID:
+            continue
+
+        try:
+            send_packet(
+                message_type=PEER_HEARTBEAT,
+                address=address,
+                sequence=get_sequence_num()
+            )
+        except OSError as error:
+            print(
+                f"CLIENT {MY_PEER_ID}: "
+                f"Could not send heartbeat to Peer {peer_id}: {error}"
+            )
 
 
 # Activating a dead peer
 def handle_heartbeat(peer_id):
+
     LAST_SEEN[peer_id] = time.time()
+
     if peer_id in INACTIVE_PEERS:
+
         INACTIVE_PEERS.remove(peer_id)
+
+        for failed_peers in FAILED_PEERS.values():
+            failed_peers.discard(peer_id)
+
         print(
             f"CLIENT {MY_PEER_ID}: "
             f"Peer {peer_id} is active again"
@@ -355,63 +380,16 @@ def check_peer_timeouts():
 
 
 # Chunk Management
-def generate_initial_chunks():
-
-    total_chunks = len(MANIFEST["chunks"])
-
-    start_chunk = (MY_PEER_ID - 1) * total_chunks // EXPECTED_PEERS
-    end_chunk = MY_PEER_ID * total_chunks // EXPECTED_PEERS
-
-    chunk_width = MANIFEST["chunk_grid"]["chunk_width"]
-    chunk_height = MANIFEST["chunk_grid"]["chunk_height"]
-
-    print(
-        f"CLIENT {MY_PEER_ID}: "
-        f"Generating chunks {start_chunk} to {end_chunk - 1}"
-    )
-
-    for chunk_id in range(start_chunk, end_chunk):
-
-        chunk_info = MANIFEST["chunks"][chunk_id]
-
-        first_x = chunk_info["x"]
-        first_y = chunk_info["y"]
-
-        chunk = b""
-
-        for row in range(chunk_height):
-
-            y = first_y + row
-
-            for column in range(chunk_width):
-
-                x = first_x + column
-
-                pixel = (x * 17 + y * 31) % 256
-
-                chunk += bytes([pixel])
-
-        apply_chunk(MAP_DATA, chunk, chunk_id)
-
-        save_chunk(chunk_id, chunk)
-
-        RECEIVED_CHUNKS.add(chunk_id)
-
-    print(
-        f"CLIENT {MY_PEER_ID}: "
-        f"Initial chunks generated successfully"
-    )
-
 def request_chunk(chunk_id, peer_id):
 
     if chunk_id in RECEIVED_CHUNKS:
-        return
+        return False
 
     if peer_id not in PEERS or peer_id in INACTIVE_PEERS:
-        return
+        return False
 
     if len(pending_requests) >= MAX_PENDING_REQUESTS:
-        return
+        return False
 
     peer_address = PEERS[peer_id]
 
@@ -428,6 +406,7 @@ def request_chunk(chunk_id, peer_id):
         "chunk_id": chunk_id,
         "peer_id": peer_id,
         "address": peer_address,
+        "source": "peer",
         "time": time.time()
     }
 
@@ -440,15 +419,87 @@ def request_chunk(chunk_id, peer_id):
             f"Requesting Chunk {chunk_id} from Peer {peer_id}"
         )
 
+        return True
+
     except OSError:
 
         del pending_requests[sequence]
 
         FAILED_PEERS.setdefault(chunk_id, set()).add(peer_id)
 
+        return False
+
+def request_chunk_from_server(chunk_id):
+
+    if chunk_id in RECEIVED_CHUNKS:
+        return False
+
+    if len(pending_requests) >= MAX_PENDING_REQUESTS:
+        return False
+
+    current_time = time.time()
+
+    retry_time = SERVER_RETRY_AFTER.get(chunk_id, 0)
+
+    if current_time < retry_time:
+        return False
+
+    sequence = get_sequence_num()
+
+    packet = create_packet(
+        message_type=CHUNK_REQ,
+        sequence_num=sequence,
+        peer_id=MY_PEER_ID,
+        chunk_id=chunk_id
+    )
+
+    pending_requests[sequence] = {
+        "chunk_id": chunk_id,
+        "peer_id": None,
+        "address": SERVER_ADDRESS,
+        "source": "server",
+        "time": current_time
+    }
+
+    try:
+
+        client.sendto(packet, SERVER_ADDRESS)
+
+        print(
+            f"CLIENT {MY_PEER_ID}: "
+            f"Requesting Chunk {chunk_id} from SERVER"
+        )
+
+        return True
+
+    except OSError:
+
+        del pending_requests[sequence]
+
+        SERVER_RETRY_AFTER[chunk_id] = (
+            time.time() + REQUEST_TIMEOUT
+        )
+
+        return False
+
+
 def request_missing_chunks():
 
-    for chunk_id in range(len(MANIFEST["chunks"])):
+    total_chunks = len(MANIFEST["chunks"])
+
+    if not PEER_BITMAPS:
+        return
+
+    start = ((MY_PEER_ID - 1) * total_chunks) // EXPECTED_PEERS
+    end = (MY_PEER_ID * total_chunks) // EXPECTED_PEERS
+
+    chunk_order = (
+        list(range(start, end))
+        + list(range(0, start))
+        + list(range(end, total_chunks))
+    )
+
+    for chunk_id in chunk_order:
 
         if len(pending_requests) >= MAX_PENDING_REQUESTS:
             break
@@ -456,16 +507,17 @@ def request_missing_chunks():
         if chunk_id in RECEIVED_CHUNKS:
             continue
 
-        # Don't request a chunk already being downloaded.
-        already_requested = any(
+        pending_peer_request = any(
             request["chunk_id"] == chunk_id
+            and request["source"] == "peer"
             for request in pending_requests.values()
         )
 
-        if already_requested:
+        if pending_peer_request:
             continue
 
-        # Find a peer that has the chunk.
+        requested_from_peer = False
+
         for peer_id, available_chunks in PEER_BITMAPS.items():
 
             if peer_id not in PEERS:
@@ -480,14 +532,80 @@ def request_missing_chunks():
             if peer_id in FAILED_PEERS.get(chunk_id, set()):
                 continue
 
-            request_chunk(chunk_id, peer_id)
+            if request_chunk(chunk_id, peer_id):
+                requested_from_peer = True
+                break
 
-            break
+        if requested_from_peer:
+            continue
 
+        pending_server_request = any(
+            request["chunk_id"] == chunk_id
+            and request["source"] == "server"
+            for request in pending_requests.values()
+        )
+
+        if not pending_server_request:
+            request_chunk_from_server(chunk_id)
+
+def process_received_chunk(received_sequence, chunk_id, payload, address):
+
+    if received_sequence not in pending_requests:
+        return
+
+    request_info = pending_requests[received_sequence]
+
+    if request_info["address"] != address:
+        return
+
+    if request_info["chunk_id"] != chunk_id:
+        return
+
+    try:
+
+        apply_chunk(MAP_DATA, payload, chunk_id)
+
+        save_chunk(chunk_id, payload)
+
+        RECEIVED_CHUNKS.add(chunk_id)
+
+        for sequence, request in list(pending_requests.items()):
+            if request["chunk_id"] == chunk_id:
+                del pending_requests[sequence]
+
+        SERVER_RETRY_AFTER.pop(chunk_id, None)
+
+        if request_info["source"] == "server":
+
+            print(
+                f"CLIENT {MY_PEER_ID}: "
+                f"Received Chunk {chunk_id} from SERVER"
+            )
+
+        else:
+
+            print(
+                f"CLIENT {MY_PEER_ID}: "
+                f"Received Chunk {chunk_id} from Peer "
+                f"{request_info['peer_id']}"
+            )
+
+        send_peer_bitmap()
+
+    except (ValueError, KeyError) as error:
+
+        print(
+            f"CLIENT {MY_PEER_ID}: "
+            f"Invalid chunk {chunk_id}: {error}"
+        )
 
 def send_chunk(chunk_id, address, received_sequence):
 
     if chunk_id not in LOCAL_CHUNKS:
+        print(
+            f"CLIENT {MY_PEER_ID}: "
+            f"Requested Chunk {chunk_id} is not available locally."
+        )
         return
 
     payload = LOCAL_CHUNKS[chunk_id]
@@ -528,25 +646,39 @@ def retry_pending_requests():
 
     for sequence, request in list(pending_requests.items()):
 
-        elapsed = current_time - request["time"]
+        chunk_id = request["chunk_id"]
 
-        if elapsed < REQUEST_TIMEOUT:
+        if chunk_id in RECEIVED_CHUNKS:
+            del pending_requests[sequence]
             continue
 
-        chunk_id = request["chunk_id"]
-        peer_id = request["peer_id"]
+        elapsed = current_time - request["time"]
 
-        print(
-            f"CLIENT {MY_PEER_ID}: "
-            f"Chunk {chunk_id} request to Peer {peer_id} timed out"
-        )
+        if elapsed >= REQUEST_TIMEOUT:
 
-        # Mark the peer as failed for this chunk.
-        FAILED_PEERS.setdefault(chunk_id, set()).add(peer_id)
+            del pending_requests[sequence]
 
-        # Remove the expired request.
-        del pending_requests[sequence]
+            if request["source"] == "peer":
 
+                peer_id = request["peer_id"]
+
+                FAILED_PEERS.setdefault(chunk_id, set()).add(peer_id)
+
+                print(
+                    f"CLIENT {MY_PEER_ID}: "
+                    f"Chunk {chunk_id} request to Peer {peer_id} timed out"
+                )
+
+            else:
+
+                SERVER_RETRY_AFTER[chunk_id] = (
+                    current_time + REQUEST_TIMEOUT
+                )
+
+                print(
+                    f"CLIENT {MY_PEER_ID}: "
+                    f"Chunk {chunk_id} request to SERVER timed out"
+                )
 
 # Initializing Map
 def initialize_map():
@@ -583,6 +715,8 @@ def verify_map():
         f"Complete map verified successfully"
     )
 
+    return True
+
 
 def save_map():
 
@@ -595,7 +729,6 @@ def save_map():
 
 
 def send_map_complete():
-
     packet = create_packet(
         message_type=MAP_COMPLETE,
         sequence_num=get_sequence_num(),
@@ -603,12 +736,25 @@ def send_map_complete():
         payload=b""
     )
 
-    # Notify the server.
-    client.sendto(packet, SERVER_ADDRESS)
+    try:
+        client.sendto(packet, SERVER_ADDRESS)
+    except OSError as error:
+        print(
+            f"CLIENT {MY_PEER_ID}: "
+            f"Could not notify server: {error}"
+        )
 
-    # Notify every known peer.
-    for address in PEERS.values():
-        client.sendto(packet, address)
+    for peer_id, address in PEERS.items():
+        if peer_id == MY_PEER_ID:
+            continue
+
+        try:
+            client.sendto(packet, address)
+        except OSError as error:
+            print(
+                f"CLIENT {MY_PEER_ID}: "
+                f"Could not notify Peer {peer_id}: {error}"
+            )
 
 
 #Khaled
@@ -700,243 +846,281 @@ def apply_chunk(map_data, payload, chunk_id):
 # End
 
 
-def handle_packets(
-    message_type,
-    received_sequence,
-    peer_id,
-    payload,
-    flags,
-    chunk_id,
-    timestamp_ms,
-    address
-):
-    # Handle packets received from the server.
+def handle_packets():
+
+    try:
+        packet_info = receive_packet()
+
+    except socket.timeout:
+        return
+
+    except ValueError as error:
+        print(
+            f"CLIENT {MY_PEER_ID}: "
+            f"Ignoring invalid packet: {error}"
+        )
+        return
+
+    except OSError as error:
+        if getattr(error, "winerror", None) == 10054:
+            return
+        raise
+
+    if packet_info is None:
+        return
+
+    (
+        message_type,
+        received_sequence,
+        peer_id,
+        payload,
+        flags,
+        chunk_id,
+        timestamp_ms,
+        address
+    ) = packet_info
+
     if address == SERVER_ADDRESS:
 
         if message_type == PEER_LIST:
-            if received_sequence in pending_init_sequences:
-                del pending_init_sequences[received_sequence]
-                update_peer_list(payload)
+
+            if received_sequence not in pending_init_sequences:
+                return
+
+            del pending_init_sequences[received_sequence]
+
+            update_peer_list(payload)
+
+        elif message_type == CHUNK_DATA:
+
+            process_received_chunk(
+                received_sequence,
+                chunk_id,
+                payload,
+                address
+            )
 
         return
 
-    # Ignore packets from peers that are not in our peer list.
-    if peer_id not in PEERS or PEERS[peer_id] != address:
-        print(f"CLIENT {MY_PEER_ID}: Packet from unknown peer {address}")
+    if peer_id not in PEERS:
         return
 
-    # Handle heartbeat packets.
+    if PEERS[peer_id] != address:
+        return
+
+    LAST_SEEN[peer_id] = time.time()
+
     if message_type == PEER_HEARTBEAT:
+
         handle_heartbeat(peer_id)
-        return
 
-    # Handle chunk requests from other peers.
-    if message_type == CHUNK_REQ:
+    elif message_type == CHUNK_REQ:
+
         send_chunk(chunk_id, address, received_sequence)
-        return
 
-    # Handle received chunk data.
-    if message_type == CHUNK_DATA:
+    elif message_type == CHUNK_DATA:
 
-        if received_sequence not in pending_requests:
-            return
+        process_received_chunk(
+            received_sequence,
+            chunk_id,
+            payload,
+            address
+        )
 
-        request_info = pending_requests[received_sequence]
+    elif message_type == CHUNK_BITMAP:
 
-        if request_info["address"] != address:
-            return
-
-        if request_info["peer_id"] != peer_id:
-            return
-
-        if request_info["chunk_id"] != chunk_id:
-            return
-
-        try:
-            apply_chunk(MAP_DATA, payload, chunk_id)
-
-            save_chunk(chunk_id, payload)
-
-            RECEIVED_CHUNKS.add(chunk_id)
-
-            del pending_requests[received_sequence]
-
-            print(
-                f"CLIENT {MY_PEER_ID}: "
-                f"Received Chunk {chunk_id} from Peer {peer_id}"
-            )
-
-            send_peer_bitmap()
-
-        except (ValueError, KeyError) as error:
-            print(
-                f"CLIENT {MY_PEER_ID}: "
-                f"Invalid chunk {chunk_id}: {error}"
-            )
-
-        return
-
-    # Handle chunk availability advertisements.
-    if message_type == CHUNK_BITMAP:
         update_peer_bitmap(peer_id, payload)
-        return
 
-    # Handle completion announcements.
-    if message_type == MAP_COMPLETE:
+    elif message_type == MAP_COMPLETE:
+
         COMPLETED_PEERS.add(peer_id)
 
         print(
             f"CLIENT {MY_PEER_ID}: "
-            f"Peer {peer_id} completed the map"
+            f"Peer {peer_id} completed the map."
+        )
+# ==========================================
+# Main
+# =========================================
+
+if __name__ == "__main__":
+
+    try:
+
+        # 1. Initialize connection with the server
+        send_init()
+
+        # 2. Request the map manifest
+        request_manifest()
+
+        # Reconstruct the global manifest
+        MANIFEST = json.loads(
+            b"".join(
+                MANIFEST_PARTS[i]
+                for i in range(len(MANIFEST_PARTS))
+            ).decode("utf-8")
         )
 
-        return
+        print("Manifest loaded successfully.")
 
-# ============================================================
-# MAIN
-# ============================================================
+        # 3. Initialize an empty map
+        initialize_map()
 
-try:
+        # 4. Start with no chunks
+        LOCAL_CHUNKS.clear()
+        RECEIVED_CHUNKS.clear()
+        pending_requests.clear()
+        PEER_BITMAPS.clear()
+        FAILED_PEERS.clear()
+        COMPLETED_PEERS.clear()
+        LAST_SEEN.clear()
+        INACTIVE_PEERS.clear()
 
-    print("=" * 50)
-    print(f"CLIENT {MY_PEER_ID} STARTED")
-    print("=" * 50)
+        # Advertise our initially empty bitmap
+        send_peer_bitmap()
 
-    # 1. Register with the server.
-    send_init()
+        # 5. Main execution loop
+        last_heartbeat = 0
+        last_bitmap = 0
+        last_peer_refresh = 0
+        last_completion = 0
 
-    # 2. Request the manifest.
-    request_manifest()
+        map_completed = False
 
-    # The original construct_manifest() creates a local variable.
-    # This assigns the same manifest data to the global variable
-    # without modifying the protected function.
-    MANIFEST = json.loads(
-        b"".join(
-            MANIFEST_PARTS[i]
-            for i in range(len(MANIFEST_PARTS))
-        ).decode("utf-8")
-    )
+        while True:
 
-    # 3. Initialize the map.
-    initialize_map()
+            current_time = time.time()
 
-    # 4. Generate this peer's initial chunks.
-    generate_initial_chunks()
+            # ----------------------------------
+            # Refresh peer list
+            # ----------------------------------
 
-    # 5. Advertise available chunks.
-    send_peer_bitmap()
+            if current_time - last_peer_refresh >= PEER_REFRESH_INTERVAL:
 
-    print(f"CLIENT {MY_PEER_ID}: Starting P2P communication...")
+                refresh_peer_list()
 
-    # Use short waits so incoming peer messages are handled promptly.
-    client.settimeout(0.2)
+                last_peer_refresh = current_time
 
-    last_init_time = time.time()
-    last_heartbeat_time = time.time()
-    last_bitmap_time = time.time()
-    last_complete_time = 0
+            # ----------------------------------
+            # Send heartbeats
+            # ----------------------------------
 
-    map_finished = False
+            if current_time - last_heartbeat >= HEARTBEAT_INTERVAL:
 
-    while True:
+                send_heartbeat()
 
-        current_time = time.time()
+                last_heartbeat = current_time
 
-        # Refresh the peer list.
-        if current_time - last_init_time >= PEER_REFRESH_INTERVAL:
+            # ----------------------------------
+            # Detect inactive peers
+            # ----------------------------------
 
-            refresh_peer_list()
+            check_peer_timeouts()
 
-            last_init_time = current_time
+            # ----------------------------------
+            # Broadcast our bitmap periodically
+            # ----------------------------------
 
-        # Send heartbeats.
-        if current_time - last_heartbeat_time >= HEARTBEAT_INTERVAL:
+            if current_time - last_bitmap >= BITMAP_INTERVAL:
 
-            send_heartbeat()
+                send_peer_bitmap()
 
-            last_heartbeat_time = current_time
+                last_bitmap = current_time
 
-        # Detect inactive peers.
-        check_peer_timeouts()
+            # ----------------------------------
+            # Request missing chunks
+            # ----------------------------------
 
-        # Advertise our available chunks.
-        if current_time - last_bitmap_time >= BITMAP_INTERVAL:
+            if not map_completed:
 
-            send_peer_bitmap()
+                request_missing_chunks()
 
-            last_bitmap_time = current_time
-
-        # Request missing chunks.
-        if not map_finished:
-
-            request_missing_chunks()
+            # ----------------------------------
+            # Retry timed-out requests
+            # ----------------------------------
 
             retry_pending_requests()
 
-        # Receive and process one packet.
-        try:
+            # ----------------------------------
+            # Receive and process packets
+            # ----------------------------------
 
-            packet_data = receive_packet()
+            handle_packets()
 
-            handle_packets(*packet_data)
+            # ----------------------------------
+            # Verify and save completed map
+            # ----------------------------------
 
-        except socket.timeout:
-            pass
+            if not map_completed:
 
-        # Check whether our own map is complete.
-        if not map_finished:
+                expected_chunks = {
+                    chunk["id"] for chunk in MANIFEST["chunks"]
+                }
 
-            if len(RECEIVED_CHUNKS) == len(MANIFEST["chunks"]):
+                if RECEIVED_CHUNKS == expected_chunks:
 
-                verify_map()
+                    if verify_map():
 
-                save_map()
+                        save_map()
 
-                map_finished = True
+                        map_completed = True
 
-                print(
-                    f"CLIENT {MY_PEER_ID}: "
-                    f"DOWNLOAD COMPLETED"
-                )
+                        send_map_complete()
 
-        # Keep announcing completion so peers that join later
-        # can also learn that we have finished.
-        if map_finished:
+                        last_completion = time.time()
 
-            if current_time - last_complete_time >= COMPLETE_INTERVAL:
+                        print(
+                            "Map completed and verified successfully."
+                        )
 
-                send_map_complete()
+                        print(
+                            f"CLIENT {MY_PEER_ID}: "
+                            "Staying online to serve other peers."
+                        )
 
-                last_complete_time = current_time
+            # ----------------------------------
+            # Announce completion periodically
+            # ----------------------------------
 
-            # Stay alive to serve other peers until all four finish.
-            if len(COMPLETED_PEERS) + 1 >= EXPECTED_PEERS:
+            if map_completed:
 
-                print(
-                    f"CLIENT {MY_PEER_ID}: "
-                    f"All peers completed. Shutting down."
-                )
+                current_time = time.time()
 
-                break
+                if current_time - last_completion >= COMPLETE_INTERVAL:
 
+                    send_map_complete()
 
-except socket.timeout:
+                    last_completion = current_time
 
-    print(f"CLIENT {MY_PEER_ID}: Server did not respond in time")
+                # ----------------------------------
+                # Check whether all peers completed
+                # ----------------------------------
 
-except (ValueError, TypeError, KeyError, struct.error) as error:
+                if (
+                    len(PEERS) >= EXPECTED_PEERS - 1
+                    and all(
+                        peer_id in COMPLETED_PEERS
+                        for peer_id in PEERS
+                    )
+                ):
 
-    print(f"CLIENT {MY_PEER_ID}: Protocol/Data Error: {error}")
+                    print(
+                        f"CLIENT {MY_PEER_ID}: "
+                        "All peers completed. Shutting down."
+                    )
 
-except OSError as error:
+                    break
 
-    print(f"CLIENT {MY_PEER_ID}: Socket Error: {error}")
+            time.sleep(0.1)
 
-finally:
+    except KeyboardInterrupt:
 
-    print(f"CLIENT {MY_PEER_ID}: Closing socket...")
+        print("\nClient stopped by user.")
 
-    client.close()
+    except Exception as error:
 
-    print(f"CLIENT {MY_PEER_ID}: Socket closed")
+        print(f"Client error: {error}")
+
+    finally:
+
+        client.close()
