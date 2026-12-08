@@ -5,9 +5,9 @@ import hashlib
 import struct
 
 from protocol import (
-    create_packet, parse_packet,
+    ALL_COMPLETE, create_packet, parse_packet,
     INIT, PEER_LIST, MANIFEST_REQ,
-    CHUNK_REQ, CHUNK_DATA, MAP_COMPLETE,
+    CHUNK_REQ, CHUNK_DATA, MAP_COMPLETE, PEER_HEARTBEAT,
     ACK, RETRANSMIT, MANIFEST_DATA, MAX_PAYLOAD_SIZE
 )
 
@@ -65,12 +65,17 @@ MANIFEST = {
 }
 
 registered_peers = {}
+last_seen = {}
 completed_peers = set()
+active_peers = set()
+client_timeout = 10
 server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 server_socket.settimeout(0.01)
 
 def register_peer(peer_id, address):
     registered_peers[peer_id] = address
+    active_peers.add(peer_id)
+    last_seen[peer_id] = time.time()
     print(f"SERVER: Registered Peer ID {peer_id} with address {address}")
 
 def get_peer_list(excluded_peer_id):
@@ -88,6 +93,7 @@ def serve():
     tokens = capacity
     last_refill = time.monotonic()
     while True:
+        # Refill tokens based on elapsed time since last refill
         now = time.monotonic()
         tokens = min(capacity, tokens + (now - last_refill) * rate)
         last_refill = now
@@ -98,10 +104,23 @@ def serve():
             server_socket.sendto(response, address)
             continue
 
+        for peer_id in last_seen.keys():
+            if (peer_id in active_peers) and (time.time() - last_seen[peer_id] > client_timeout):
+                print(f"SERVER: Peer {peer_id} has been inactive for more than {client_timeout} seconds. Handling...")
+                active_peers.discard(peer_id)
+
         try:
             packet, address = server_socket.recvfrom(BUFFER_SIZE)
         except socket.timeout:
             continue
+        except OSError as error:
+            if getattr(error, "winerror", None) == 10054:
+                print(
+                    "SERVER: Ignoring UDP reset from an unreachable peer: "
+                    f"{error}"
+                )
+                continue
+            raise
 
         try:
             message_type, sequence_num, peer_id, payload, flags, chunk_id, timestamp_ms = parse_packet(packet)
@@ -121,6 +140,23 @@ def serve():
             )
             server_socket.sendto(response, address)
             print(f"SERVER: Sent peer list to Peer {peer_id}")
+
+        elif peer_id not in registered_peers:
+            print(f"SERVER: Ignoring packet from unregistered Peer ID {peer_id} at {address}")
+            continue
+
+        # To be decided
+        # elif message_type == PEER_LIST_REFRESH:
+        #     peers = get_peer_list(peer_id)
+        #     response = create_packet(
+        #         message_type=PEER_LIST,
+        #         sequence_num=sequence_num,
+        #         peer_id=0,
+        #         flags=0x00,
+        #         payload=json.dumps(peers).encode("utf-8")
+        #     )
+        #     server_socket.sendto(response, address)
+        #     print(f"SERVER: Sent peer list to Peer {peer_id}")
 
         elif message_type == MANIFEST_REQ:
             manifest_bytes = json.dumps(MANIFEST, separators=(",", ":")).encode("utf-8")
@@ -152,10 +188,35 @@ def serve():
             packet_queue.append((response, address))
 
         elif message_type == MAP_COMPLETE:
-            completed_peers.add(peer_id)
-            if registered_peers.keys() <= completed_peers:
-                pass
-            
+            if peer_id not in completed_peers:
+                completed_peers.add(peer_id)
+                print(f"SERVER: Peer {peer_id} has completed the map. Total completed: {len(completed_peers)}/{len(active_peers)}")
+                # Send ACK to the peer
+                response = create_packet(
+                    message_type=MAP_COMPLETE,
+                    sequence_num=sequence_num,
+                    peer_id=0,
+                    flags=ACK,
+                    payload=b"",
+                )
+                server_socket.sendto(response, address)
+                # If all active peers have completed the map, send ALL_COMPLETE to all clients
+                if active_peers and active_peers.issubset(completed_peers):
+                    print("SERVER: All clients have completed the map. Sending ALL_COMPLETE to all clients.")
+                    for peer_id, address in registered_peers.items():
+                        response = create_packet(
+                            message_type=ALL_COMPLETE,
+                            sequence_num=sequence_num,
+                            peer_id=0,
+                            flags=0x00,
+                            payload=b"",
+                        )
+                        server_socket.sendto(response, address)
+
+        elif message_type == PEER_HEARTBEAT:
+            last_seen[peer_id] = time.time()
+            print(f"SERVER: Received heartbeat from Peer {peer_id}")
+        
         else: 
             print(f"SERVER: ERROR: Server received packet of type {message_type}.")
 

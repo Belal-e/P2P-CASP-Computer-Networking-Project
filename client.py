@@ -39,7 +39,8 @@ PEER_STATS = {}           # {peer_id: {"rtt": float| None, "sent": int, "acked":
 MANIFEST = None
 MANIFEST_PARTS = {}
 
-
+# State Authority (Khaled)
+ALL_CLIENTS_COMPLETE = False
 
 # Ziad: Basic sending packet function over UDP
 def send_packet(msg_type, dest_address, sequence_num, payload=b"", flags=0, chunk_id=0):
@@ -106,7 +107,6 @@ def receive_packet():
 
 # Ziad: Use this function whenever you want to generate a new sequence number
 def get_sequence_num():
-
     global sequence_counter
     sequence_counter += 1
 
@@ -217,6 +217,10 @@ def apply_chunk(map_data, payload, chunk_id):
 
 
 def handle_packet():
+    global ALL_CLIENTS_COMPLETE
+
+    # elif message_type == ALL_COMPLETE:
+    #     ALL_CLIENTS_COMPLETE = True
     pass
 
 

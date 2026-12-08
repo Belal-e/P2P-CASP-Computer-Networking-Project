@@ -21,11 +21,12 @@ CHUNK_DATA = 5
 MAP_COMPLETE = 6
 MANIFEST_REQ = 7
 MANIFEST_DATA = 8
+ALL_COMPLETE = 9
 
 VALID_MESSAGE_TYPES = {
     INIT, PEER_LIST, PEER_HEARTBEAT,
     CHUNK_BITMAP, CHUNK_REQ, CHUNK_DATA, MAP_COMPLETE,
-    MANIFEST_REQ, MANIFEST_DATA
+    MANIFEST_REQ, MANIFEST_DATA, ALL_COMPLETE
 }
 
 # Flags
@@ -122,8 +123,8 @@ def parse_packet(packet):
         raise ValueError("ERROR: Payload Length Mismatch")
 
     # Checking packet TTL
-    current_time_ms = int(time.time() * 1000) & 0xFFFF
-    packet_age = (current_time_ms - timestamp_ms) & 0xFFFF
+    # current_time_ms = int(time.time() * 1000) & 0xFFFF
+    # packet_age = (current_time_ms - timestamp_ms) & 0xFFFF
 
     # if packet_age > MAX_TTL_MS:
     #     raise ValueError("ERROR: Packet is Expired")
