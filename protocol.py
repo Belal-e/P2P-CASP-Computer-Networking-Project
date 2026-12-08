@@ -47,17 +47,18 @@ def create_packet(message_type, sequence_num, peer_id, payload = b"", flags = 0,
     if not (0 <= peer_id <= 0xFFFF):
         raise ValueError("ERROR: Invalid Peer ID!!")
 
-    if not (0 <= chunk_id <= 0xFF):
-        raise ValueError("ERROR: Invalid Chunk ID!!")
+    if not isinstance(payload, bytes):
+        raise TypeError("ERROR: Payload must be bytes!!")
+    
+    if len(payload) > MAX_PAYLOAD_SIZE:
+        raise ValueError("ERROR: Payload exceeds 1200 Bytes!!")
 
     if flags & ~(0x0 | ACK | RETRANSMIT):
         raise ValueError("ERROR: Invalid Flag!!")
 
-    if not isinstance(payload, bytes):
-        raise TypeError("ERROR: Payload must be bytes!!")
+    if not (0 <= chunk_id <= 0xFF):
+        raise ValueError("ERROR: Invalid Chunk ID!!")
 
-    if len(payload) > MAX_PAYLOAD_SIZE:
-        raise ValueError("ERROR: Payload exceeds 1200 Bytes!!")
 
     time_stamp_ms = int(time.time() * 1000) & 0xFFFF   # Getting only right most 16 bits
 
@@ -75,6 +76,8 @@ def create_packet(message_type, sequence_num, peer_id, payload = b"", flags = 0,
     )
 
     return header + payload
+
+
 
 # Parsing a received packet
 def parse_packet(packet):

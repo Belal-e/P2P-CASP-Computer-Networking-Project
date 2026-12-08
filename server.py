@@ -67,7 +67,7 @@ MANIFEST = {
 registered_peers = {}
 completed_peers = set()
 server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-server_socket.settimeout(1)
+server_socket.settimeout(0.01)
 
 def register_peer(peer_id, address):
     registered_peers[peer_id] = address
