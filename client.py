@@ -42,6 +42,21 @@ MANIFEST_PARTS = {}
 # State Authority (Khaled)
 ALL_CLIENTS_COMPLETE = False
 
+#Peer Discovery & Bitmaps (Belall)
+PEERS = {}  # {peer_id: (ip, port)}
+PEER_BITMAPS = {}  # {peer_id: bitmap}
+LOCAL_CHUNKS = {}  # {chunk_id: chunk_data}
+INACTIVE_PEERS = set()  # Set of peer_ids that are considered inactive
+pending_init_sequences = {} # {sequence_num: time_sent}
+
+PEER_REFRESH_INTERVAL = 2.0  # Interval to refresh peer list
+BITMAP_INTERVAL = 0.5  # Interval to send bitmap updates
+MIN_BITMAP_GAP = 0.1  # Minimum time gap between bitmap updates to the same peer
+INIT_RETRY_INTERVAL = 0.5  # Interval to retry sending INIT messages to peers
+INIT_MAX_RETRIES = 10  # Maximum number of INIT retries before considering a peer inactive
+INIT_SEQ_EXPIRY = 5.0  # Time after which an unanswered INIT counts as lost
+_last_bitmap_sent = {}  # {peer_id: last_sent_time} to track last bitmap sent time for each peer
+
 # Ziad: Basic sending packet function over UDP
 def send_packet(msg_type, dest_address, sequence_num, payload=b"", flags=0, chunk_id=0):
     """ Builds a protocol packet and send it to the destiation address
@@ -212,8 +227,195 @@ def apply_chunk(map_data, payload, chunk_id):
             chunk[chunk_start:chunk_start + chunk_width]
         )
 
+#Belal: Handle incoming packets
 
+def send_init():
+    """ Sends INIT messages to all known peers and tracks the sequence numbers for retries. """
+    print(f"CLIENT {MY_PEER_ID}: Sending INIT ...")
+    pending_init_sequences.clear()  # Clear previous pending sequences  
 
+    for attempt in range(INIT_MAX_RETRIES):
+        sequence = get_sequence_num()
+        pending_init_sequences[sequence] = time.time()  #records the sequence so we can only accept its = reply
+
+        sent = send_packet(
+            msg_type=INIT,
+            dest_address=SERVER_ADDRESS,
+            sequence_num=sequence,
+            payload=b"Hello Server"
+        )
+
+        if not sent:
+            pending_init_sequences.pop(sequence, None)  # Remove if sending failed
+            time.sleep (INIT_RETRY_INTERVAL)
+            continue
+
+        deadline = time.time() + INIT_RETRY_INTERVAL #wait max 500ms
+
+        while time.time() < deadline:
+            packet = receive_packet()
+
+            if packet is None:
+                continue
+
+            (   message_type,
+                received_sequence,
+                peer_id,
+                payload,
+                flags,
+                chunk_id,
+                timestamp_ms,
+                address
+                ) = packet #unpack the received packet
+
+            if address != SERVER_ADDRESS:
+                print(f"CLIENT {MY_PEER_ID}: Received packet from unexpected address {address}. Ignoring.")
+                continue
+
+            if message_type != PEER_LIST:
+                print(f"CLIENT {MY_PEER_ID}: Expected PEER_LIST response, got {message_type}. Ignoring.")
+                continue
+
+            if received_sequence != sequence:
+                print(f"CLIENT {MY_PEER_ID}: Unexpected Sequence Number {received_sequence}. Ignoring.")
+                continue
+
+            pending_init_sequences.pop(sequence, None)  #Remove the sequence from pending since we got a response
+            update_peer_list(payload)  # Update the peer list with the received payload
+            print(f"CLIENT {MY_PEER_ID}: Initialization completed (attempt {attempt})")
+            return True # Exit the function after successfully receiving the peer list
+
+        pending_init_sequences.pop(sequence, None)  # Remove the sequence from pending if no response was received
+        print(f"CLIENT {MY_PEER_ID}: INIT attempt {attempt} timed out, retrying...")
+
+    raise TimeoutError(f"CLIENT {MY_PEER_ID}: Failed to receive PEER_LIST after {INIT_MAX_RETRIES} attempts.")
+
+def update_peer_list(payload):
+    try:
+        received_peers = json.loads(payload.decode("utf-8")) #decode bytes to text
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:  #throws away corrupted loads
+        print(f"CLIENT {MY_PEER_ID}: Failed to decode peer list: {e}")
+        return
+
+    old_peers = PEERS.copy()  # Keep a copy of the old peer list for comparison
+    PEERS.clear()  # Clear the current peer list
+    now = time.time()  # Current time for last_seen updates
+
+    for peer in received_peers:
+        peer_id = int(peer["peer_id"])
+        address = tuple(peer["address"])  # Convert list to tuple for address
+
+        if peer_id == MY_PEER_ID:
+            continue  # Skip self
+
+        PEERS[peer_id] = address  # Update the peer list with the new address
+
+        if peer_id not in PEER_STATS: #defaults
+            PEER_STATS[peer_id] = {
+                "rtt": None, 
+                "sent": 0, 
+                "acked": 0, 
+                "lost": 0, 
+                "last_seen": now}
+
+    for peer_id in list(PEER_BITMAPS):
+        if peer_id not in PEERS:
+            del PEER_BITMAPS[peer_id]  # Remove bitmap for peers no longer in the list
+
+    for peer_id in list(PEER_STATS):                         #Same cleanup for Ziad's stats dictionary
+        if peer_id not in PEERS:                             #If server removed this peer...
+            del PEER_STATS[peer_id]                          #...delete its stats entry
+            INACTIVE_PEERS.discard(peer_id)                  #...and remove it from the dead-peer set
+
+    if old_peers != PEERS:                                  
+        print(f"CLIENT {MY_PEER_ID}: Peer list updated -> {PEERS}")
+        if LOCAL_CHUNKS:                                     # If we already own chunks, immediately tell new peers
+            send_peer_bitmap(force=True)
+
+def refresh_peer_list():
+    now = time.time()
+
+    for seq, sent_time in list(pending_init_sequences.items()):
+        if now - sent_time > INIT_SEQ_EXPIRY:
+            del pending_init_sequences[seq]  # Remove expired sequences
+
+    sequence = get_sequence_num()
+    pending_init_sequences[sequence] = now  # Track the new sequence number
+
+    sent = send_packet(
+        msg_type=INIT,
+        dest_address=SERVER_ADDRESS,
+        sequence_num=sequence,
+        payload=b"Hello Server"
+    )
+
+    if not sent:
+        pending_init_sequences.pop(sequence, None)  # Remove if sending failed
+
+def create_bitmap():    #Compresses up to 256 owned chunks into a compact 32-byte binary mask
+    if MANIFEST is None:
+        return b"\x00" * 32  # Return an empty bitmap if manifest is not available
+
+    total_chunks = len(MANIFEST["chunks"])
+    bitmap = bytearray((total_chunks + 7) // 8)  # Initialize a 32-byte bitmap
+    
+    for chunk_id in LOCAL_CHUNKS:
+        if 0 <= chunk_id < total_chunks:
+            byte_index = chunk_id // 8
+            bit_index = chunk_id % 8
+            bitmap[byte_index] |= (1 << bit_index)  # Set the corresponding bit
+
+    return bytes(bitmap)  # Return the bitmap as an immutable bytes object
+
+def update_peer_bitmap(peer_id, bitmap):  #Converts a neighbor's 32-byte bitmap back into a fast Python set
+    if MANIFEST is None:
+        return  # Do nothing if manifest is not available
+
+    total_chunks = len(MANIFEST["chunks"])
+    expected_size = (total_chunks + 7) // 8
+
+    if len(bitmap) != expected_size:
+        print(f"CLIENT {MY_PEER_ID}: Received bitmap of unexpected size from peer {peer_id}. Ignoring.")
+        return
+
+    available_chunks = set()    #makes a set for available chunks
+
+    for chunk_id in range(total_chunks):
+        byte_index = chunk_id // 8
+        bit_index = chunk_id % 8
+
+        if bitmap[byte_index] & (1 << bit_index):  # Check if the bit is set
+            available_chunks.add(chunk_id)
+
+    PEER_BITMAPS[peer_id] = available_chunks  # Update the peer's bitmap in the dictionary
+
+def send_peer_bitmap(force=False):  #Broadcasts our bitmap to active neighbors
+    global _last_bitmap_sent
+
+    if MANIFEST is None:
+        return  # Do nothing if manifest is not available
+
+    now = time.time()
+
+    if not force and (now - _last_bitmap_sent.get(MY_PEER_ID, 0) < MIN_BITMAP_GAP):
+        return  # Skip sending if the minimum gap has not passed
+
+    bitmap = create_bitmap()
+    if not bitmap:
+        return  # Do nothing if bitmap creation failed
+
+    _last_bitmap_sent[MY_PEER_ID] = now  # Update the last sent time for this client
+
+    for peer_id, peer_address in PEERS.items():
+        if peer_id == MY_PEER_ID or peer_id in INACTIVE_PEERS:
+            continue  # Skip sending to self
+
+        send_packet(
+            msg_type=CHUNK_BITMAP,
+            dest_address=peer_address,
+            sequence_num=get_sequence_num(),
+            payload=bitmap
+        )
 
 
 def handle_packet():
