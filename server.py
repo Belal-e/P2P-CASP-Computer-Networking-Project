@@ -4,6 +4,10 @@ import time
 import hashlib
 import struct
 
+#server side randomness
+import os, random
+random.seed(int(os.getenv("P2P_SEED", "42")))
+
 from protocol import (
     ALL_COMPLETE, create_packet, parse_packet,
     INIT, PEER_LIST, MANIFEST_REQ,

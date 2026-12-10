@@ -7,7 +7,41 @@ import hashlib
 from pathlib import Path # To maintain hard disc
 from protocol import *
 
+#DATA EXTRACTION CODE //////////////////////////////////////////////
+import csv
+import os
+import random
 
+# 1. Read runner contract (falls back cleanly during manual local runs)
+SEED = int(os.getenv("P2P_SEED", "42"))
+RUN_DIR = Path(os.getenv("P2P_RUN_DIR", "."))
+RUN_DIR.mkdir(parents=True, exist_ok=True)
+random.seed(SEED)
+
+# 2. OS-safe peer directory path (works on both Windows and Linux)
+def get_peer_dir(client_id: int) -> Path:
+    peer_dir = Path(f"peer_{client_id}")
+    peer_dir.mkdir(parents=True, exist_ok=True)
+    return peer_dir
+
+# 3. Call once right before client exits
+def write_metrics_csv(client_id: int, stats: dict) -> None:
+    csv_path = RUN_DIR / f"client_{client_id}_metrics.csv"
+    fieldnames = [
+        "seed",
+        "client_id",
+        "completion_time_ms",
+        "completion_pct",
+        "retransmissions",
+        "signaling_bytes",
+        "avg_rtt_ms",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerow({"seed": SEED, "client_id": client_id, **stats})
+
+# DATA EXTRACTION CODE //////////////////////////////////////////////
 
 # /////////////////////////////////  Put your globals here  /////////////////////////////////
 
