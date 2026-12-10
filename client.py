@@ -211,7 +211,7 @@ def apply_chunk(map_data, payload, chunk_id):
     if len(chunk) != chunk_width * chunk_height:
         raise ValueError("Invalid chunk size")
 
-    if hashlib.sha256(chunk).hexdigest() != chunk_info["sha256"]:
+    if hashlib.blake2s(chunk, digest_size=16).hexdigest() != chunk_info["blake2s"]:
         raise ValueError("Chunk hash mismatch")
 
     first_x = chunk_info["x"]

@@ -34,7 +34,7 @@ def get_chunk(chunk_id):
         for y in range(first_y, first_y + 4)
     )
 
-map_sha256 = hashlib.sha256(map_data).hexdigest()
+DIGEST_SIZE = 16
 
 chunk_manifest = []
 for chunk_id in range(CHUNK_GRID * CHUNK_GRID):
@@ -44,7 +44,7 @@ for chunk_id in range(CHUNK_GRID * CHUNK_GRID):
         "id": chunk_id,
         "x": chunk_col * 4,
         "y": chunk_row * 4,
-        "sha256": hashlib.sha256(get_chunk(chunk_id)).hexdigest(),
+        "blake2s": hashlib.blake2s(get_chunk(chunk_id), digest_size=DIGEST_SIZE).hexdigest(),
     })
 
 MANIFEST = {
@@ -53,14 +53,15 @@ MANIFEST = {
     "encoding": "uint8-row-major",
     "width": 64,
     "height": 64,
-    "hash_algorithm": "sha256",
+    "hash_algorithm": "blake2s",
+    "digest_size": DIGEST_SIZE,
     "chunk_grid": {
         "columns": 16,
         "rows": 16,
         "chunk_width": 4,
         "chunk_height": 4
     },
-    "map_sha256": map_sha256,
+    "map_digest": hashlib.blake2s(map_data, digest_size=DIGEST_SIZE).hexdigest(),
     "chunks": chunk_manifest
 }
 
@@ -68,45 +69,102 @@ registered_peers = {}
 last_seen = {}
 completed_peers = set()
 active_peers = set()
-client_timeout = 10
+pending_acks = {}
+CLIENT_TIMEOUT = 5 #seconds
+ACK_TIMEOUT = 0.5 #seconds
+manifest_bytes = json.dumps(MANIFEST, separators=(",", ":")).encode("utf-8")
+part_size = MAX_PAYLOAD_SIZE - 4
+parts = [
+    manifest_bytes[i : i + part_size]
+    for i in range(0, len(manifest_bytes), part_size)
+    ]
+
 server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 server_socket.settimeout(0.01)
 
 def register_peer(peer_id, address):
-    registered_peers[peer_id] = address
-    active_peers.add(peer_id)
-    last_seen[peer_id] = time.time()
-    print(f"SERVER: Registered Peer ID {peer_id} with address {address}")
+    if peer_id not in registered_peers.keys():
+        registered_peers[peer_id] = address
+        active_peers.add(peer_id)
+        last_seen[peer_id] = time.monotonic()
+        print(f"SERVER: Registered Peer ID {peer_id} with address {address}")
 
 def get_peer_list(excluded_peer_id):
     return [
         {"peer_id": peer_id, "address": address}
-        for peer_id, address in registered_peers.items()
+        for peer_id, address in zip(active_peers, [registered_peers[p] for p in active_peers])
         if peer_id != excluded_peer_id
     ]
 
-def serve():
+if __name__ == "__main__":
     server_socket.bind((SERVER_HOST, SERVER_PORT))
     print(f"SERVER: Listening on {SERVER_HOST}:{SERVER_PORT}")
-    packet_queue = []
+    control_packet_queue = []
+    data_packet_queue = []
     capacity = rate = 6250
     tokens = capacity
     last_refill = time.monotonic()
     while True:
-        # Refill tokens based on elapsed time since last refill
+        #Refill tokens based on elapsed time since last refill
         now = time.monotonic()
         tokens = min(capacity, tokens + (now - last_refill) * rate)
         last_refill = now
-        
-        if len(packet_queue) > 0 and len (packet_queue[0][0]) <= tokens:
-            response, address = packet_queue.pop(0)
-            tokens -= len(response)
-            server_socket.sendto(response, address)
-            continue
 
+        #Check timed out ACKS
+        for ack_key, state in list(pending_acks.items()):
+            sent_at = state['sent_at']
+            if sent_at is None or now - sent_at < ACK_TIMEOUT:
+                continue
+
+            peer_id, seq_num, msg_type, index = ack_key
+            if not state['retransmitted']:
+                if msg_type == CHUNK_DATA:
+                    response = create_packet(
+                        message_type=CHUNK_DATA,
+                        sequence_num=seq_num,
+                        peer_id=peer_id,
+                        flags=RETRANSMIT,
+                        payload=get_chunk(index),
+                        chunk_id=index
+                    )
+                elif msg_type == MANIFEST_DATA:
+                    payload = struct.pack("!HH", index, len(parts)) + parts[index]
+                    response = create_packet(
+                        message_type=MANIFEST_DATA,
+                        sequence_num=seq_num,
+                        peer_id=peer_id,
+                        flags=RETRANSMIT,
+                        payload=payload,
+                    )
+                #Reset the time to None so this can be ignored until the scheduler sets its time again
+                state['sent_at'] = None
+                data_packet_queue.append((response, state['address'], ack_key, True))
+
+            else:
+                del pending_acks[ack_key]
+
+        if len(control_packet_queue) > 0 and len(control_packet_queue[0][0]) <= tokens:
+            response, address = control_packet_queue.pop(0)
+            server_socket.sendto(response, address)
+            tokens -= len(response)
+
+        if len(data_packet_queue) > 0 and len(data_packet_queue[0][0]) <= tokens:
+            response, address, ack_key, is_retry = data_packet_queue.pop(0)
+            if ack_key is None or ack_key in pending_acks:
+                server_socket.sendto(response, address)
+                tokens -= len(response)
+
+                if ack_key is not None:
+                    state = pending_acks[ack_key]
+                    state['sent_at'] = time.monotonic()
+                    if is_retry:
+                        state['retransmitted'] = True
+
+        #Track live peers
         for peer_id in last_seen.keys():
-            if (peer_id in active_peers) and (time.time() - last_seen[peer_id] > client_timeout):
-                print(f"SERVER: Peer {peer_id} has been inactive for more than {client_timeout} seconds. Handling...")
+            elapsed = time.monotonic() - last_seen[peer_id]
+            if (peer_id in active_peers) and (elapsed > CLIENT_TIMEOUT):
+                print(f"SERVER: Peer {peer_id} has been inactive for more than {CLIENT_TIMEOUT} seconds. Handling...")
                 active_peers.discard(peer_id)
 
         try:
@@ -128,6 +186,7 @@ def serve():
             print(f"SERVER: Ignoring invalid packet from {address}: {error}")
             continue
 
+        #INIT HANDLING
         if message_type == INIT:
             register_peer(peer_id, address)
             peers = get_peer_list(peer_id)
@@ -138,44 +197,47 @@ def serve():
                 flags=0x00,
                 payload=json.dumps(peers).encode("utf-8")
             )
-            server_socket.sendto(response, address)
-            print(f"SERVER: Sent peer list to Peer {peer_id}")
+            control_packet_queue.append((response, address))
+            #print(f"SERVER: Sent peer list to Peer {peer_id}")
 
         elif peer_id not in registered_peers:
             print(f"SERVER: Ignoring packet from unregistered Peer ID {peer_id} at {address}")
             continue
 
-        # To be decided
-        # elif message_type == PEER_LIST_REFRESH:
-        #     peers = get_peer_list(peer_id)
-        #     response = create_packet(
-        #         message_type=PEER_LIST,
-        #         sequence_num=sequence_num,
-        #         peer_id=0,
-        #         flags=0x00,
-        #         payload=json.dumps(peers).encode("utf-8")
-        #     )
-        #     server_socket.sendto(response, address)
-        #     print(f"SERVER: Sent peer list to Peer {peer_id}")
-
+        #MANIFEST HANDLING
         elif message_type == MANIFEST_REQ:
-            manifest_bytes = json.dumps(MANIFEST, separators=(",", ":")).encode("utf-8")
-            part_size = MAX_PAYLOAD_SIZE - 4
-            parts = [
-                manifest_bytes[i : i + part_size]
-                for i in range(0, len(manifest_bytes), part_size)]
+            if flags != ACK:
+                for index, part in enumerate(parts):
+                    payload = struct.pack("!HH", index, len(parts)) + part
+                    response = create_packet(
+                        message_type=MANIFEST_DATA,
+                        sequence_num=sequence_num,
+                        peer_id=0,
+                        flags=0x00,
+                        payload=payload
+                    )
+                    ack_key = (peer_id, sequence_num, MANIFEST_DATA, index)
+                    pending_acks[ack_key] = {'sent_at': None, 'address': address, 'retransmitted': False}
+                    data_packet_queue.append((response, address, ack_key, False))
+                
+        elif message_type == MANIFEST_DATA and flags == ACK:
+            try:
+                index_text = payload.decode("utf-8")
+                index = int(index_text)
+            except (ValueError, UnicodeDecodeError):
+                print("SERVER: Malformed payload for MANIFEST_DATA ACK.")
+                continue
+            if index in range(0, len(parts)):
+                ack_key = (peer_id, sequence_num, MANIFEST_DATA, index)
+                if ack_key in pending_acks:
+                    del pending_acks[ack_key]
+                else:
+                    print(f"SERVER: Received unexpected MANIFEST DATA ACK from Peer {peer_id} with sequence number {sequence_num}")
+            else:
+                print("SERVER: Malformed payload for MANIFEST_DATA ACK: Index out of range.")
 
-            for index, part in enumerate(parts):
-                payload = struct.pack("!HH", index, len(parts)) + part
-                response = create_packet(
-                    message_type=MANIFEST_DATA,
-                    sequence_num=sequence_num,
-                    peer_id=0,
-                    flags=0x00,
-                    payload=payload
-                )
-                server_socket.sendto(response, address)
 
+        #CHUNK HANDLING
         elif message_type == CHUNK_REQ:
             response = create_packet(
                 message_type=CHUNK_DATA,
@@ -185,40 +247,47 @@ def serve():
                 payload=get_chunk(chunk_id),
                 chunk_id=chunk_id
             )
-            packet_queue.append((response, address))
+            ack_key = (peer_id, sequence_num, CHUNK_DATA, chunk_id)
+            pending_acks[ack_key] = {'sent_at': None, 'address': address, 'retransmitted': False}
+            data_packet_queue.append((response, address, ack_key, False))
 
+        elif message_type == CHUNK_DATA and flags == ACK:
+            ack_key = (peer_id, sequence_num, CHUNK_DATA, chunk_id)
+            if ack_key in pending_acks:
+                del pending_acks[ack_key]
+            else :
+                print(f"SERVER: Received unexpected CHUNK DATA ACK from Peer {peer_id} with sequence number {sequence_num}")
+
+        #MAP_COMPLETE HANDLING
         elif message_type == MAP_COMPLETE:
-            if peer_id not in completed_peers:
-                completed_peers.add(peer_id)
-                print(f"SERVER: Peer {peer_id} has completed the map. Total completed: {len(completed_peers)}/{len(active_peers)}")
-                # Send ACK to the peer
-                response = create_packet(
-                    message_type=MAP_COMPLETE,
-                    sequence_num=sequence_num,
-                    peer_id=0,
-                    flags=ACK,
-                    payload=b"",
-                )
-                server_socket.sendto(response, address)
-                # If all active peers have completed the map, send ALL_COMPLETE to all clients
-                if active_peers and active_peers.issubset(completed_peers):
-                    print("SERVER: All clients have completed the map. Sending ALL_COMPLETE to all clients.")
-                    for peer_id, address in registered_peers.items():
-                        response = create_packet(
-                            message_type=ALL_COMPLETE,
-                            sequence_num=sequence_num,
-                            peer_id=0,
-                            flags=0x00,
-                            payload=b"",
-                        )
-                        server_socket.sendto(response, address)
+            completed_peers.add(peer_id)
+            print(f"SERVER: Peer {peer_id} has completed the map.")
+            # Send ACK to the peer
+            response = create_packet(
+                message_type=MAP_COMPLETE,
+                sequence_num=sequence_num,
+                peer_id=0,
+                flags=ACK,
+                payload=b"",
+            )
+            control_packet_queue.append((response, address))
+            # If all active peers have completed the map, send ALL_COMPLETE to all clients
+            if active_peers and active_peers.issubset(completed_peers):
+                print("SERVER: All clients have completed the map. Sending ALL_COMPLETE to all clients.")
+                for peer_id, address in registered_peers.items():
+                    response = create_packet(
+                        message_type=ALL_COMPLETE,
+                        sequence_num=sequence_num,
+                        peer_id=0,
+                        flags=0x00,
+                        payload=b"",
+                    )
+                    control_packet_queue.append((response, address))
 
+        #HEARTBEAT HANDLING
         elif message_type == PEER_HEARTBEAT:
-            last_seen[peer_id] = time.time()
+            last_seen[peer_id] = time.monotonic()
             print(f"SERVER: Received heartbeat from Peer {peer_id}")
         
         else: 
-            print(f"SERVER: ERROR: Server received packet of type {message_type}.")
-
-if __name__ == "__main__":
-    serve()
+            print(f"SERVER: ERROR: Server received packet of type {message_type} with flag {flags} from Peer {peer_id}.")
