@@ -3,6 +3,7 @@ import socket
 import struct
 import time
 import json
+import zlib
 import hashlib
 from pathlib import Path # To maintain hard disc
 from protocol import *
@@ -168,64 +169,75 @@ def get_sequence_num():
 
 # Khaled
 def request_manifest():
-    current_sequence = get_sequence_num()
-
     print(f"CLIENT {MY_PEER_ID}: Requesting Manifest from server...")
-
-    packet = create_packet(
-    message_type=MANIFEST_REQ,
-    sequence_num=current_sequence,
-    peer_id=MY_PEER_ID,
-    payload=b"Hello Server"
-    )
-
-    client.sendto(packet, SERVER_ADDRESS)
-
+    MANIFEST_PARTS.clear()
+    expected_count = None
+    current_sequence = get_sequence_num()
     while True:
-        packet = receive_packet()
-
-        if packet is None:
+        sent = send_packet(
+            msg_type=MANIFEST_REQ,
+            dest_address=SERVER_ADDRESS,
+            sequence_num=current_sequence,
+            payload=b"",
+        )
+        if not sent:
+            time.sleep(0.05)
             continue
 
-        (
-            message_type,
-            received_sequence,
-            peer_id,
-            payload,
-            flags,
-            chunk_id,
-            timestamp_ms,
-            address
-        ) = packet
+        request_deadline = time.monotonic() + 0.5
 
-        if address != SERVER_ADDRESS:
-            raise ValueError("ERROR: Response received from unexpected address!!")
-        
-        if message_type != MANIFEST_DATA:
-            raise ValueError("ERROR: Expected MANIFEST_DATA response!!")
-        
-        if received_sequence != current_sequence:
-            raise ValueError("ERROR: Unexpected Sequence Number!!")
+        while time.monotonic() < request_deadline:
+            packet = receive_packet()
+            if packet is None:
+                continue
 
-        expected_count = None
+            (
+                message_type,
+                received_sequence,
+                peer_id,
+                payload,
+                flags,
+                chunk_id,
+                timestamp_ms,
+                address,
+            ) = packet
 
-        index, count = struct.unpack("!HH", payload[:4])
-        if expected_count is not None and count != expected_count:
-            raise ValueError("Inconsistent manifest part count")
-        
-        expected_count = count
-        MANIFEST_PARTS[index] = payload[4:] 
+            if address != SERVER_ADDRESS:
+                continue
+            if message_type != MANIFEST_DATA:
+                continue
+            if received_sequence != current_sequence:
+                continue
+            if len(payload) < 4:
+                continue
 
-        if index == expected_count - 1:
-            construct_manifest(expected_count)
-            break
+            index, count = struct.unpack("!HH", payload[:4])
+            if count == 0 or index >= count:
+                continue
+            if expected_count is not None and count != expected_count:
+                continue
+
+            expected_count = count
+            MANIFEST_PARTS[index] = payload[4:]
+
+            send_packet(
+                msg_type=MANIFEST_DATA,
+                dest_address=SERVER_ADDRESS,
+                sequence_num=current_sequence,
+                payload=str(index).encode("utf-8"),
+                flags=ACK,
+            )
+
+            if len(MANIFEST_PARTS) == expected_count:
+                construct_manifest(expected_count)
+                return
 
 
 # Khaled
 def construct_manifest(expected_count):
     global MANIFEST
     MANIFEST_BYTES = b"".join(MANIFEST_PARTS[i] for i in range(expected_count))
-    MANIFEST = json.loads(MANIFEST_BYTES.decode("utf-8"))
+    MANIFEST = json.loads(zlib.decompress(MANIFEST_BYTES).decode("utf-8"))
     print(f"CLIENT {MY_PEER_ID}: Manifest constructed successfully.")
 
 
@@ -270,7 +282,7 @@ def send_init():
 
     for attempt in range(INIT_MAX_RETRIES):
         sequence = get_sequence_num()
-        pending_init_sequences[sequence] = time.time()  #records the sequence so we can only accept its = reply
+        pending_init_sequences[sequence] = time.monotonic()  #records the sequence so we can only accept its = reply
 
         sent = send_packet(
             msg_type=INIT,
@@ -284,9 +296,9 @@ def send_init():
             time.sleep (INIT_RETRY_INTERVAL)
             continue
 
-        deadline = time.time() + INIT_RETRY_INTERVAL #wait max 500ms
+        deadline = time.monotonic() + INIT_RETRY_INTERVAL #wait max 500ms
 
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             packet = receive_packet()
 
             if packet is None:
@@ -333,7 +345,7 @@ def update_peer_list(payload):
 
     old_peers = PEERS.copy()  # Keep a copy of the old peer list for comparison
     PEERS.clear()  # Clear the current peer list
-    now = time.time()  # Current time for last_seen updates
+    now = time.monotonic()  # Current time for last_seen updates
 
     for peer in received_peers:
         peer_id = int(peer["peer_id"])
@@ -367,7 +379,7 @@ def update_peer_list(payload):
             send_peer_bitmap(force=True)
 
 def refresh_peer_list():
-    now = time.time()
+    now = time.monotonic()
 
     for seq, sent_time in list(pending_init_sequences.items()):
         if now - sent_time > INIT_SEQ_EXPIRY:
@@ -429,7 +441,7 @@ def send_peer_bitmap(force=False):  #Broadcasts our bitmap to active neighbors
     if MANIFEST is None:
         return  # Do nothing if manifest is not available
 
-    now = time.time()
+    now = time.monotonic()
 
     if not force and (now - _last_bitmap_sent.get(MY_PEER_ID, 0) < MIN_BITMAP_GAP):
         return  # Skip sending if the minimum gap has not passed

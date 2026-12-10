@@ -3,6 +3,7 @@ import json
 import time
 import hashlib
 import struct
+import zlib
 
 #server side randomness
 import os, random
@@ -74,9 +75,11 @@ last_seen = {}
 completed_peers = set()
 active_peers = set()
 pending_acks = {}
+acked_keys = set()
 CLIENT_TIMEOUT = 5 #seconds
 ACK_TIMEOUT = 0.5 #seconds
-manifest_bytes = json.dumps(MANIFEST, separators=(",", ":")).encode("utf-8")
+raw_manifest_bytes = json.dumps(MANIFEST, separators=(",", ":")).encode("utf-8")
+manifest_bytes = zlib.compress(raw_manifest_bytes)
 part_size = MAX_PAYLOAD_SIZE - 4
 parts = [
     manifest_bytes[i : i + part_size]
@@ -87,27 +90,44 @@ server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 server_socket.settimeout(0.01)
 
 def register_peer(peer_id, address):
-    if peer_id not in registered_peers.keys():
-        registered_peers[peer_id] = address
-        active_peers.add(peer_id)
-        last_seen[peer_id] = time.monotonic()
+    was_registered = peer_id in registered_peers
+    registered_peers[peer_id] = address
+    mark_peer_active(peer_id)
+    if not was_registered:
         print(f"SERVER: Registered Peer ID {peer_id} with address {address}")
 
 def get_peer_list(excluded_peer_id):
     return [
         {"peer_id": peer_id, "address": address}
-        for peer_id, address in zip(active_peers, [registered_peers[p] for p in active_peers])
+        for peer_id, address in ((peer_id, registered_peers[peer_id]) for peer_id in active_peers) 
         if peer_id != excluded_peer_id
     ]
+
+def mark_peer_active(peer_id):
+    last_seen[peer_id] = time.monotonic()
+    if peer_id not in active_peers:
+        active_peers.add(peer_id)
+        print(f"SERVER: Peer {peer_id} is active again.")
 
 if __name__ == "__main__":
     server_socket.bind((SERVER_HOST, SERVER_PORT))
     print(f"SERVER: Listening on {SERVER_HOST}:{SERVER_PORT}")
     control_packet_queue = []
-    data_packet_queue = []
+    chunk_packet_queue = []
+    manifest_packet_queue = []
+    chunk_bytes_since_manifest = 0
     capacity = rate = 6250
     tokens = capacity
     last_refill = time.monotonic()
+
+    def queue_data_packet(response, address, ack_key, is_retry):
+        packet_queue = (
+            manifest_packet_queue
+            if ack_key[2] == MANIFEST_DATA
+            else chunk_packet_queue
+        )
+        packet_queue.append((response, address, ack_key, is_retry))
+
     while True:
         #Refill tokens based on elapsed time since last refill
         now = time.monotonic()
@@ -142,27 +162,62 @@ if __name__ == "__main__":
                     )
                 #Reset the time to None so this can be ignored until the scheduler sets its time again
                 state['sent_at'] = None
-                data_packet_queue.append((response, state['address'], ack_key, True))
+                queue_data_packet(response, state['address'], ack_key, True)
 
             else:
                 del pending_acks[ack_key]
 
+        # Control packet queue (PEER_LIST, ALL_COMPLETE)
         if len(control_packet_queue) > 0 and len(control_packet_queue[0][0]) <= tokens:
             response, address = control_packet_queue.pop(0)
             server_socket.sendto(response, address)
             tokens -= len(response)
 
-        if len(data_packet_queue) > 0 and len(data_packet_queue[0][0]) <= tokens:
-            response, address, ack_key, is_retry = data_packet_queue.pop(0)
-            if ack_key is None or ack_key in pending_acks:
-                server_socket.sendto(response, address)
-                tokens -= len(response)
+        # Manifest and Chunk queue with priority for chunks
+        has_chunks = bool(chunk_packet_queue)
+        has_manifest = bool(manifest_packet_queue)
+        if has_chunks and has_manifest:
+            manifest_size = len(manifest_packet_queue[0][0])
+            preferred_type = (
+                MANIFEST_DATA
+                if chunk_bytes_since_manifest >= 3 * manifest_size
+                else CHUNK_DATA
+            )
+        elif has_chunks:
+            preferred_type = CHUNK_DATA
+        elif has_manifest:
+            preferred_type = MANIFEST_DATA
+        else:
+            preferred_type = None
 
-                if ack_key is not None:
+        if preferred_type is not None:
+            other_type = (
+                MANIFEST_DATA if preferred_type == CHUNK_DATA else CHUNK_DATA
+            )
+            for message_type in (preferred_type, other_type):
+                packet_queue = (
+                    manifest_packet_queue
+                    if message_type == MANIFEST_DATA
+                    else chunk_packet_queue
+                )
+                while packet_queue and packet_queue[0][2] not in pending_acks:
+                    packet_queue.pop(0)
+
+                if packet_queue and len(packet_queue[0][0]) <= tokens:
+                    response, address, ack_key, is_retry = packet_queue.pop(0)
+                    server_socket.sendto(response, address)
+                    tokens -= len(response)
+
                     state = pending_acks[ack_key]
                     state['sent_at'] = time.monotonic()
                     if is_retry:
                         state['retransmitted'] = True
+
+                    if message_type == MANIFEST_DATA:
+                        chunk_bytes_since_manifest = 0
+                    else:
+                        chunk_bytes_since_manifest += len(response)
+                    break
 
         #Track live peers
         for peer_id in last_seen.keys():
@@ -210,6 +265,7 @@ if __name__ == "__main__":
 
         #MANIFEST HANDLING
         elif message_type == MANIFEST_REQ:
+            mark_peer_active(peer_id)
             if flags != ACK:
                 for index, part in enumerate(parts):
                     payload = struct.pack("!HH", index, len(parts)) + part
@@ -221,10 +277,13 @@ if __name__ == "__main__":
                         payload=payload
                     )
                     ack_key = (peer_id, sequence_num, MANIFEST_DATA, index)
+                    if ack_key in pending_acks or ack_key in acked_keys:
+                        continue
                     pending_acks[ack_key] = {'sent_at': None, 'address': address, 'retransmitted': False}
-                    data_packet_queue.append((response, address, ack_key, False))
+                    queue_data_packet(response, address, ack_key, False)
                 
         elif message_type == MANIFEST_DATA and flags == ACK:
+            mark_peer_active(peer_id)
             try:
                 index_text = payload.decode("utf-8")
                 index = int(index_text)
@@ -235,6 +294,7 @@ if __name__ == "__main__":
                 ack_key = (peer_id, sequence_num, MANIFEST_DATA, index)
                 if ack_key in pending_acks:
                     del pending_acks[ack_key]
+                    acked_keys.add(ack_key)
                 else:
                     print(f"SERVER: Received unexpected MANIFEST DATA ACK from Peer {peer_id} with sequence number {sequence_num}")
             else:
@@ -243,6 +303,7 @@ if __name__ == "__main__":
 
         #CHUNK HANDLING
         elif message_type == CHUNK_REQ:
+            mark_peer_active(peer_id)
             response = create_packet(
                 message_type=CHUNK_DATA,
                 sequence_num=sequence_num,
@@ -252,18 +313,23 @@ if __name__ == "__main__":
                 chunk_id=chunk_id
             )
             ack_key = (peer_id, sequence_num, CHUNK_DATA, chunk_id)
+            if ack_key in pending_acks or ack_key in acked_keys:
+                continue
             pending_acks[ack_key] = {'sent_at': None, 'address': address, 'retransmitted': False}
-            data_packet_queue.append((response, address, ack_key, False))
+            queue_data_packet(response, address, ack_key, False)
 
         elif message_type == CHUNK_DATA and flags == ACK:
+            last_seen[peer_id] = time.monotonic()
             ack_key = (peer_id, sequence_num, CHUNK_DATA, chunk_id)
             if ack_key in pending_acks:
                 del pending_acks[ack_key]
+                acked_keys.add(ack_key)
             else :
                 print(f"SERVER: Received unexpected CHUNK DATA ACK from Peer {peer_id} with sequence number {sequence_num}")
 
         #MAP_COMPLETE HANDLING
         elif message_type == MAP_COMPLETE:
+            mark_peer_active(peer_id)
             completed_peers.add(peer_id)
             print(f"SERVER: Peer {peer_id} has completed the map.")
             # Send ACK to the peer
@@ -290,7 +356,7 @@ if __name__ == "__main__":
 
         #HEARTBEAT HANDLING
         elif message_type == PEER_HEARTBEAT:
-            last_seen[peer_id] = time.monotonic()
+            mark_peer_active(peer_id)
             print(f"SERVER: Received heartbeat from Peer {peer_id}")
         
         else: 
