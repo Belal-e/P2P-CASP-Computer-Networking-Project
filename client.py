@@ -50,6 +50,10 @@ def write_metrics_csv(client_id: int, stats: dict) -> None:
 MY_PEER_ID = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 MY_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 5000 + MY_PEER_ID
 
+# Disc Globals
+CHUNK_DIRECTORY = Path(__file__).parent
+PEER_CHUNK_DIRECTORY = CHUNK_DIRECTORY / f"peer_{MY_PEER_ID}"
+
 # Address Identification
 SERVER_ADDRESS = ("127.0.0.1", 5000)
 BIND_IP = "0.0.0.0"
@@ -65,10 +69,10 @@ SEQUENCE_MAX = 0xFFFFFFFF
 
 # Heartbeats & RTT
 HEARTBEAT_INTERVAL = 0.5  # Client sends a probe to every known peer every 0.5 seconds  (used by the main)
-PROBE_EXPIRY = 1.0        # An unanswered probe older than this counts as lost
+PROBE_EXPIRY = 1.0        # An unanswered probe older than this considered as lost
 RTT_ALPHA = 0.125	      # How much a new RTT sample changes the average (12.5%).
 pending_probes = {}       # {seq: (peer_id, time_sent)}  probes sent, not answered yet
-PEER_STATS = {}           # {peer_id: {"rtt": float| None, "sent": int, "acked": int, "lost": int, "last_seen": float}}          
+PEER_STATS = {}           # {peer_id: {"rtt": float| None, "sent": int, "acked": int, "lost": int, "last_seen": float}} 
 
 # Manifest (Khaled)
 MANIFEST = None
@@ -83,7 +87,6 @@ PEER_BITMAPS = {}  # {peer_id: bitmap}
 LOCAL_CHUNKS = {}  # {chunk_id: chunk_data}
 INACTIVE_PEERS = set()  # Set of peer_ids that are considered inactive
 pending_init_sequences = {} # {sequence_num: time_sent}
-
 PEER_REFRESH_INTERVAL = 2.0  # Interval to refresh peer list
 BITMAP_INTERVAL = 0.5  # Interval to send bitmap updates
 MIN_BITMAP_GAP = 0.1  # Minimum time gap between bitmap updates to the same peer
@@ -91,6 +94,33 @@ INIT_RETRY_INTERVAL = 0.5  # Interval to retry sending INIT messages to peers
 INIT_MAX_RETRIES = 10  # Maximum number of INIT retries before considering a peer inactive
 INIT_SEQ_EXPIRY = 5.0  # Time after which an unanswered INIT counts as lost
 _last_bitmap_sent = {}  # {peer_id: last_sent_time} to track last bitmap sent time for each peer
+
+
+pending_requests = {}   # {sequence_num: {"chunk_id": chunk_id, "peer_id": peer_id, "time", time}}
+MAX_PENDING_REQUESTS = 32
+TRIED_PEERS = {}  # {chunk_id: set of peer_ids that didn't answer in time}
+REQUEST_TIMEOUT = 0.5 # seconds to wait for a chunk before trying the next peer
+DUPLICATES = {} # {chunk_id: duplicate}
+CHUNKS_FROM = {} # {location: [chunk ids]}
+CHUNK_ACK_TIMEOUT = 0.5      # wait this long for an ACK before resending
+MAX_CHUNK_RETRIES = 3        # total sends per chunk before giving up
+unacked_chunks = {}          # {(requester_address, seq): {"chunk_id": chunk_id, "time": float, "tries": int}}
+
+PEER_TIMEOUT = 3.0     # no heartbeat for this long = peer considered dead (about 6 missed rounds)
+INACTIVE_PEERS = set() # peers currently considered dead
+
+
+LOSS_WEIGHT = 4 # How packet loss affects the peer's score
+MAP_DATA = None
+COMPLETED_PEERS = set()
+
+         
+
+MAX_PACKETS_PER_LOOP = 200 
+# Chunk globals (Ziad)
+
+
+
 
 # Ziad: Basic sending packet function over UDP
 def send_packet(msg_type, dest_address, sequence_num, payload=b"", flags=0, chunk_id=0):
@@ -166,6 +196,67 @@ def get_sequence_num():
     return sequence_counter
 
 
+# Ziad: Helper Function for heartbeats
+def new_peer_stats(current_time):
+    return {"rtt": None, "acked": 0, "lost": 0, "last_seen": current_time}
+
+# Ziad: Sending heartbeat to every known peer
+def send_heartbeat():
+    current_time = time.monotonic()
+
+    for sequence_num, (peer_id, sent_at) in list(pending_probes.items()):
+        if current_time - sent_at > PROBE_EXPIRY:
+            del pending_probes[sequence_num]
+            PEER_STATS.setdefault(peer_id, new_peer_stats(current_time))["lost"] += 1
+
+    for peer_id, address in PEERS.items():
+        PEER_STATS.setdefault(peer_id, new_peer_stats(current_time))
+        sequence_num = get_sequence_num()
+        pending_probes[sequence_num] = (peer_id, current_time)
+        sent = send_packet(msg_type=PEER_HEARTBEAT, dest_address=address, sequence_num=sequence_num)
+
+
+
+# Ziad: Handling received heartbeat
+def handle_heartbeat(received_packet):
+    (
+        message_type,
+        received_sequence,
+        peer_id,
+        payload,
+        flags,
+        chunk_id,
+        timestamp_ms,
+        address
+    ) = received_packet
+
+    if PEERS.get(peer_id) != address:
+        return
+
+    current_time = time.monotonic()
+
+    if peer_id in INACTIVE_PEERS:
+        INACTIVE_PEERS.discard(peer_id)
+        print(f"CLIENT {MY_PEER_ID}: Peer {peer_id} is active again.")
+
+    # Any heartbeat, question or answer, proves the peer is alive right now
+    PEER_STATS.setdefault(peer_id, new_peer_stats(current_time))["last_seen"] = current_time
+
+    # Their probe: echo it back with the same sequence number and ACK
+    if not (flags & ACK):
+        sent = send_packet(msg_type=PEER_HEARTBEAT, dest_address=address, sequence_num=received_sequence, flags=ACK)
+        return
+
+    # Their answer to our probe
+    probe = pending_probes.pop(received_sequence, None)
+
+    if probe is None or probe[0] != peer_id:
+        return
+
+    rtt = current_time - probe[1]
+    stats = PEER_STATS[peer_id]
+    stats["acked"] += 1
+    stats["rtt"] = rtt if stats["rtt"] is None else (1 - RTT_ALPHA) * stats["rtt"] + RTT_ALPHA * rtt
 
 # Khaled
 def request_manifest():
@@ -274,7 +365,6 @@ def apply_chunk(map_data, payload, chunk_id):
         )
 
 #Belal: Handle incoming packets
-
 def send_init():
     """ Sends INIT messages to all known peers and tracks the sequence numbers for retries. """
     print(f"CLIENT {MY_PEER_ID}: Sending INIT ...")
@@ -464,16 +554,490 @@ def send_peer_bitmap(force=False):  #Broadcasts our bitmap to active neighbors
         )
 
 
+# Calculates peer score for every known peer
+def peer_score(peer_id):
+    stats = PEER_STATS.get(peer_id)
+
+    if stats is None or stats["rtt"] is None:
+        return float("inf")
+
+    # Calculating loss
+    total = stats["acked"] + stats["lost"]
+    loss = stats["lost"] / total if total else 0
+
+    # peer_score = rtt * (1+ loss_weight * loss)
+    return stats["rtt"] * (1 + LOSS_WEIGHT * loss)
+
+
+# Is there already an outstanding request for this chunk
+def is_pending(chunk_id):
+    return any(r["chunk_id"] == chunk_id for r in pending_requests.values())
+
+
+# Peer requesting chunk from another peer
+def request_chunk_from_peer(peer_id, chunk_id):
+    # Checking if peer exists and has the chunk in its bitmap
+    if peer_id not in PEERS:
+        return False
+
+    if chunk_id not in PEER_BITMAPS.get(peer_id, set()):
+        return False
+
+    # Maximum pending requests is acheived and chunk already is pending
+    if len(pending_requests) >= MAX_PENDING_REQUESTS or is_pending(chunk_id):
+        return False
+
+    peer_address = PEERS[peer_id]
+    sequence_num = get_sequence_num()
+
+    sent = send_packet(msg_type= CHUNK_REQ, dest_address=peer_address, sequence_num=sequence_num, chunk_id= chunk_id)
+
+    if not sent:
+        return False
+
+    # Storing the request
+    pending_requests[sequence_num] = {
+        "address": peer_address,
+        "chunk_id": chunk_id,
+        "peer_id": peer_id,
+        "time": time.monotonic()
+    }
+
+    print(f"CLIENT {MY_PEER_ID}: Requested Chunk {chunk_id} from Peer {peer_id}.")
+    return True
+    
+
+# Peer requesting chunk from server
+def request_chunk_from_server(chunk_id):
+    # Maximum pending requests is acheived and chunk already is pending
+    if len(pending_requests) >= MAX_PENDING_REQUESTS or is_pending(chunk_id):
+        return False
+
+    sequence_num = get_sequence_num()
+
+    sent = send_packet(msg_type= CHUNK_REQ, dest_address=SERVER_ADDRESS, sequence_num=sequence_num, chunk_id= chunk_id)
+
+    if not sent:
+        return False
+
+     # Storing the request
+    pending_requests[sequence_num] = {
+        "address": SERVER_ADDRESS,
+        "chunk_id": chunk_id,
+        "peer_id": None,
+        "time": time.monotonic()
+    }
+
+    print(f"CLIENT {MY_PEER_ID}: Requested Chunk {chunk_id} from Server.")
+    return True
+
+
+# Peer requesting chunk in general
+def request_chunk(chunk_id):
+    # Already have it, or a request is already on its way
+    if chunk_id in LOCAL_CHUNKS or is_pending(chunk_id):
+        return False
+
+    #Peers that already failed to answer for this chunk are skipped
+    tried = TRIED_PEERS.get(chunk_id, set())
+
+    # Peers whose bitmap says they have the chunk
+    candidate_peers = [
+        peer_id for peer_id, chunks in PEER_BITMAPS.items()
+        if peer_id in PEERS and peer_id not in INACTIVE_PEERS
+        and peer_id not in tried and chunk_id in chunks
+    ]
+
+    # Lowest score (best RTT and loss) first
+    for peer_id in sorted(candidate_peers, key=peer_score):
+        if request_chunk_from_peer(peer_id, chunk_id):
+            return True
+
+    # No peer left to ask: the server is the last resort
+    return request_chunk_from_server(chunk_id)
+
+
+# Peer asks for every chunk
+def request_missing_chunks():
+    # Nothing to do until the manifest has been downloaded
+    if MANIFEST is None:
+        return
+
+    # Maximum pending requests is acheived
+    for chunk_id in range(len(MANIFEST["chunks"])):
+        if len(pending_requests) >= MAX_PENDING_REQUESTS:
+            return
+
+        # request_chunk skips chunks we already have or already requested
+        request_chunk(chunk_id)
+
+
+def retry_pending_requests():
+    current_time = time.monotonic()
+
+    for seq, request in list(pending_requests.items()):
+
+        # Still within its time limit: leave it
+        if current_time - request["time"] < REQUEST_TIMEOUT:
+            continue
+
+        #Timed out: remove it so the chunk can be requested again
+        del pending_requests[seq]
+
+        if request["peer_id"] is not None:
+            TRIED_PEERS.setdefault(request["chunk_id"], set()).add(request["peer_id"])
+            print(f"CLIENT {MY_PEER_ID}: Chunk {request['chunk_id']} request to "
+                  f"Peer {request['peer_id']} timed out.")
+        else:
+            print(f"CLIENT {MY_PEER_ID}: Chunk {request['chunk_id']} request to Server timed out.")
+
+
+def process_received_chunk(received_seq, chunk_id, payload, address, sender_peer_id):
+    global DUPLICATE_CHUNKS
+
+    # The map must exist before a chunk can be applied
+    if MAP_DATA is None:
+        return False
+
+    # Accept data only from the server or from a known peer
+    if address != SERVER_ADDRESS and address not in PEERS.values():
+        return False
+
+    # This reply finishes its request (it may already be gone if it timed out)
+    pending_requests.pop(received_seq, None)
+
+    # Duplicate chunk
+    if chunk_id in LOCAL_CHUNKS:
+        DUPLICATES[chunk_id] = DUPLICATES.get(chunk_id, 0) + 1
+        print(f"CLIENT {MY_PEER_ID}: Duplicate Chunk {chunk_id} from {address} ({chunk_id}: {DUPLICATES[chunk_id]} duplicates)")
+        send_chunk_ack(chunk_id, address, received_seq)
+        return False
+
+    # New chunk
+    try:
+        apply_chunk(MAP_DATA, payload, chunk_id)
+        save_chunk(chunk_id, payload)        # disk and memory (LOCAL_CHUNKS)
+
+    except (ValueError, KeyError, OSError) as error:
+        print(f"CLIENT {MY_PEER_ID}: ERROR bad Chunk {chunk_id}: {error}!!")
+        return False
+
+    #Other requests still waiting for this chunk are now pointless
+    for seq in [s for s, r in pending_requests.items() if r["chunk_id"] == chunk_id]:
+        del pending_requests[seq]
+
+    # The chunk is finished, so forget which peers were tried for it
+    TRIED_PEERS.pop(chunk_id, None)
+    # Remember where it came from (feeds p2p_transfer_ratio and the >75% test)
+    source = "server" if address == SERVER_ADDRESS else f"peer_{sender_peer_id}"
+    CHUNKS_FROM.setdefault(source, []).append(chunk_id)
+
+    print(f"CLIENT {MY_PEER_ID}: Successfully received Chunk {chunk_id} from {source}.")
+
+    # Tell the other peers our bitmap changed
+    send_peer_bitmap()
+    send_chunk_ack(chunk_id, address, received_seq)
+    return True
+
+
+def send_chunk(chunk_id, address, received_seq):
+    # Look up the chunk in memory (None if peer doesn't have it)
+    payload = LOCAL_CHUNKS.get(chunk_id)
+
+    if payload is None:
+        print(f"CLIENT {MY_PEER_ID}: Chunk {chunk_id} requested but not available.")
+        return False
+
+    sent = send_packet(
+        msg_type=CHUNK_DATA,
+        dest_address=address,
+        sequence_num=received_seq,
+        payload=payload,
+        chunk_id=chunk_id
+    )
+
+    if sent:
+        # Remember it until the requester sends an ACK
+        unacked_chunks[(address, received_seq)] = {
+            "chunk_id": chunk_id,
+            "time": time.monotonic(),
+            "tries": 1
+        }
+        print(f"CLIENT {MY_PEER_ID}: Sent Chunk {chunk_id} to {address}")
+
+    return sent
+
+
+# Saving a received chunk locally after validating it
+def save_chunk(chunk_id, payload):
+    # Disc Storage
+    # PEER_CHUNK_DIRECTORY.mkdir(parents=True, exist_ok=True)
+
+    # filename = PEER_CHUNK_DIRECTORY / f"chunk_{chunk_id}.bin"
+
+    # with open(filename, "wb") as file:
+    #     file.write(payload)
+
+    # MEMORY STORAGE
+    LOCAL_CHUNKS[chunk_id] = payload
+
+
+def send_chunk_ack(chunk_id, address, seq):
+    send_packet(
+        msg_type=CHUNK_DATA,
+        dest_address=address,
+        sequence_num=seq,
+        flags=ACK,
+        chunk_id=chunk_id
+    )
+
+
+def handle_chunk_ack(address, seq):
+    unacked_chunks.pop((address, seq), None)
+
+
+def retransmit_unacked():
+    current_time = time.monotonic()
+
+    for key, info in list(unacked_chunks.items()):
+
+        # Still within the time limit: keep waiting
+        if current_time - info["time"] < CHUNK_ACK_TIMEOUT:
+            continue
+
+        address, seq = key
+
+
+        # Too many sends: the peer is probably dead (churn test), so stop resending
+        if info["tries"] >= MAX_CHUNK_RETRIES:
+            del unacked_chunks[key]
+            print(f"CLIENT {MY_PEER_ID}: Giving up on Chunk {info['chunk_id']} to {address}")
+            continue
+
+        # Resend the same chunk with the RETRANSMIT flag
+        send_packet(
+            msg_type=CHUNK_DATA,
+            dest_address=address,
+            sequence_num=seq,
+            payload=LOCAL_CHUNKS[info["chunk_id"]],
+            flags=RETRANSMIT,
+            chunk_id=info["chunk_id"]
+        )
+
+        info["time"] = current_time        # restart the 500 ms timer
+        info["tries"] += 1
+        print(f"CLIENT {MY_PEER_ID}: Retransmitted Chunk {info['chunk_id']} to {address} "
+              f"(try {info['tries']})")
+
+
+def initialize_map():
+    global MAP_DATA
+
+    width = MANIFEST["width"]
+    height = MANIFEST["height"]
+
+    MAP_DATA = bytearray(width * height)   # bytearray, because apply_chunk writes slices into it
+
+    print(f"CLIENT {MY_PEER_ID}: Map initialized ({width}x{height})")
+
+
+# Check that the map is complete and correct. Returns True or False.
+def verify_map():
+
+    total_chunks = len(MANIFEST["chunks"])
+
+    # 1. Every chunk must be present
+    if len(LOCAL_CHUNKS) != total_chunks:
+        return False
+
+    # 2. The whole map must match the BLAKE2s digest in the manifest
+    calculated_hash = hashlib.blake2s(MAP_DATA, digest_size=16).hexdigest()
+
+    if calculated_hash != MANIFEST["map_digest"]:
+        print(f"CLIENT {MY_PEER_ID}: ERROR complete map hash mismatch!!")
+        return False
+
+    # print(f"CLIENT {MY_PEER_ID}: Complete map verified successfully.")
+    return True
+
+
+# Write the finished map to disk: map_peer_<id>.bin next to the script.
+def save_map():
+    filename = CHUNK_DIRECTORY / f"map_peer_{MY_PEER_ID}.bin"
+
+    with open(filename, "wb") as file:
+        file.write(MAP_DATA)
+
+    print(f"CLIENT {MY_PEER_ID}: Complete map saved to")
+
+
+# Announce MAP_COMPLETE to the server (state authority) and to every peer.
+# Called repeatedly after completion, because UDP can lose it.
+def send_map_complete():
+    # Server: it validates the final global state
+    send_packet(msg_type=MAP_COMPLETE, dest_address=SERVER_ADDRESS,
+                sequence_num=get_sequence_num())
+
+
+def check_peer_timeouts():
+    current_time = time.monotonic()
+
+    for peer_id in list(PEERS):
+        stats = PEER_STATS.get(peer_id)
+
+        # Never heard from or probed yet: nothing to judge
+        if stats is None:
+            continue
+
+        # Already marked dead, or still within the time limit
+        if peer_id in INACTIVE_PEERS or current_time - stats["last_seen"] <= PEER_TIMEOUT:
+            continue
+
+        INACTIVE_PEERS.add(peer_id)
+        print(f"CLIENT {MY_PEER_ID}: Peer {peer_id} is inactive.")
+
+        for seq in [s for s, r in pending_requests.items() if r["peer_id"] == peer_id]:
+            del pending_requests[seq]
+
+
 def handle_packet():
     global ALL_CLIENTS_COMPLETE
 
-    # elif message_type == ALL_COMPLETE:
-    #     ALL_CLIENTS_COMPLETE = True
-    pass
+    for _ in range(MAX_PACKETS_PER_LOOP):
+        packet = receive_packet()
+
+        if packet is None:
+            return
+
+        (
+            message_type,
+            received_sequence,
+            peer_id,
+            payload,
+            flags,
+            chunk_id,
+            timestamp_ms,
+            address
+        ) = packet
+
+        # Packet came from the server
+        if address == SERVER_ADDRESS:
+
+            if message_type == PEER_LIST:
+                update_peer_list(payload)
+
+            elif message_type == CHUNK_DATA:
+                process_received_chunk(received_sequence, chunk_id, payload, address, peer_id)
+
+            elif message_type == ALL_COMPLETE:
+                ALL_CLIENTS_COMPLETE = True
+                print(f"CLIENT {MY_PEER_ID}: Server confirmed all clients completed.")
+
+            continue
+
+        # Packet came from a peer
+        if PEERS.get(peer_id) != address:
+            continue
+
+        if message_type == PEER_HEARTBEAT:
+            handle_heartbeat(packet)
+
+        elif message_type == CHUNK_BITMAP:
+            update_peer_bitmap(peer_id, payload)
+
+        elif message_type == CHUNK_REQ:
+            send_chunk(chunk_id, address, received_sequence)
+
+        elif message_type == CHUNK_DATA:
+            if flags & ACK:
+                handle_chunk_ack(address, received_sequence)      # I am the holder
+            else:
+                process_received_chunk(received_sequence, chunk_id, payload, address, peer_id)
+
 
 
 def main():
-    pass
+    try:
+        print(f"\nCLIENT {MY_PEER_ID}: Starting P2P client...")
+
+        # Initialize connection with the server and discover peers
+        send_init()
+
+        # Request the manifest from the server
+        request_manifest()
+
+        # Initialize the map using the manifest dimensions
+        initialize_map()
+
+        # Start the main loop
+        last_heartbeat = 0
+        last_refresh = 0
+        last_bitmap = 0
+        last_request = 0
+        last_complete = 0
+
+        print(f"CLIENT {MY_PEER_ID}: Starting chunk download...")
+
+        while True:
+            current_time = time.monotonic()
+
+            # Handle Incoming Packet
+            handle_packet()
+
+            # Send heartbeats and measure peer RTT
+            if current_time - last_heartbeat >= HEARTBEAT_INTERVAL:
+                send_heartbeat()
+                last_heartbeat = current_time
+
+            # Refresh the peer list
+            if current_time - last_refresh >= PEER_REFRESH_INTERVAL:
+                refresh_peer_list()
+                last_refresh = current_time
+
+            # Update peer activity
+            check_peer_timeouts()
+
+            # Retry requests that timed out
+            retry_pending_requests()
+
+            # Request missing chunks
+            if current_time - last_request >= 0.1:
+                request_missing_chunks()
+                last_request = current_time
+
+            # Broadcast peer's bitmap periodically
+            if current_time - last_bitmap >= BITMAP_INTERVAL:
+                send_peer_bitmap()
+                last_bitmap = current_time
+
+            # Retransmit chunks that haven't been acknowledged
+            retransmit_unacked()
+
+            # Check whether all chunks have been received
+            if MANIFEST is not None and len(LOCAL_CHUNKS) == len(MANIFEST["chunks"]):
+                if verify_map():
+                    # Announce completion repeatedly because UDP can lose packets
+                    if current_time - last_complete >= 2.0:
+                        send_map_complete()
+                        last_complete = current_time
+
+                    # Wait for server confirmation
+                    if ALL_CLIENTS_COMPLETE:
+                        print(f"CLIENT {MY_PEER_ID}: All peers completed the map!")
+                        break
+                else:
+                    print(f"CLIENT {MY_PEER_ID}: Map verification failed.")
+
+    except KeyboardInterrupt:
+        print(f"\nCLIENT {MY_PEER_ID}: Shutting down...")
+
+    except Exception as error:
+        print(f"CLIENT {MY_PEER_ID}: ERROR: {error}")
+
+    finally:
+        client.close()
+        print(f"CLIENT {MY_PEER_ID}: Client stopped.")
+
 
 
 if __name__ == "__main__":

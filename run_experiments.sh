@@ -159,9 +159,9 @@ for p in (5001, 5002, 5003, 5004):
         fi
     else
         # --- REAL BENCHMARK BRANCH: Launches your team's server.py and 4 client.py instances ---
-        # Pass seed & folder via env vars; cap runtime with timeout; save stdout+stderr (2>&1) to server.log
+        # Pass seed & folder via env vars; run unbuffered so SIGTERM doesn't lose output; save stdout+stderr to server.log
         P2P_SEED="$seed" P2P_RUN_DIR="$run_dir" \
-            timeout "$RUN_TIMEOUT" python3 server.py > "${run_dir}/server.log" 2>&1 &
+            timeout "$RUN_TIMEOUT" python3 -u server.py > "${run_dir}/server.log" 2>&1 &
         local srv_pid=$!                                           # Save server PID so we can shut it down later
         ACTIVE_PIDS=("$srv_pid")                                   # Register server PID with emergency cleanup
         sleep 0.3                                                  # Give server 300ms to bind port 5000 before clients connect

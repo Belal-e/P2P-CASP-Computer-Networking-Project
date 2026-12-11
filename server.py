@@ -1,3 +1,4 @@
+import errno
 import socket
 import json
 import time
@@ -207,7 +208,18 @@ if __name__ == "__main__":
                     response, address, ack_key, is_retry = packet_queue.pop(0)
                     server_socket.sendto(response, address)
                     tokens -= len(response)
-
+                    peer_id, _, _, index = ack_key
+                    retry_note = " (retransmission)" if is_retry else ""
+                    if message_type == MANIFEST_DATA:
+                        print(
+                            f"SERVER: Sent manifest part {index + 1}/{len(parts)} "
+                            f"to Peer {peer_id}{retry_note}."
+                        )
+                    else:
+                        print(
+                            f"SERVER: Sent chunk {index} to Peer {peer_id}"
+                            f"{retry_note}."
+                        )
                     state = pending_acks[ack_key]
                     state['sent_at'] = time.monotonic()
                     if is_retry:
@@ -231,7 +243,7 @@ if __name__ == "__main__":
         except socket.timeout:
             continue
         except OSError as error:
-            if getattr(error, "winerror", None) == 10054:
+            if (getattr(error, "winerror", None) == 10054 or error.errno == errno.ECONNREFUSED):
                 print(
                     "SERVER: Ignoring UDP reset from an unreachable peer: "
                     f"{error}"
@@ -257,7 +269,6 @@ if __name__ == "__main__":
                 payload=json.dumps(peers).encode("utf-8")
             )
             control_packet_queue.append((response, address))
-            #print(f"SERVER: Sent peer list to Peer {peer_id}")
 
         elif peer_id not in registered_peers:
             print(f"SERVER: Ignoring packet from unregistered Peer ID {peer_id} at {address}")
@@ -295,6 +306,7 @@ if __name__ == "__main__":
                 if ack_key in pending_acks:
                     del pending_acks[ack_key]
                     acked_keys.add(ack_key)
+                    print(f"SERVER: Received Ack for part {index + 1}/{len(parts)} of manifest from Peer {peer_id}.")
                 else:
                     print(f"SERVER: Received unexpected MANIFEST DATA ACK from Peer {peer_id} with sequence number {sequence_num}")
             else:
@@ -324,6 +336,7 @@ if __name__ == "__main__":
             if ack_key in pending_acks:
                 del pending_acks[ack_key]
                 acked_keys.add(ack_key)
+                print(f"SERVER: Received Ack for chunk {chunk_id} of manifest from Peer {peer_id}.")
             else :
                 print(f"SERVER: Received unexpected CHUNK DATA ACK from Peer {peer_id} with sequence number {sequence_num}")
 
