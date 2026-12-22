@@ -19,6 +19,10 @@ RUN_DIR = Path(os.getenv("P2P_RUN_DIR", "."))
 RUN_DIR.mkdir(parents=True, exist_ok=True)
 random.seed(SEED)
 
+SIGNALING_BYTES = 0
+CHUNK_DATA_BYTES = 0
+CHUNKS_SERVED = 0
+
 # 2. OS-safe peer directory path (works on both Windows and Linux)
 def get_peer_dir(client_id: int) -> Path:
     peer_dir = Path(f"peer_{client_id}")
@@ -33,9 +37,11 @@ def write_metrics_csv(client_id: int, stats: dict) -> None:
         "client_id",
         "completion_time_ms",
         "completion_pct",
-        "retransmissions",
-        "signaling_bytes",
-        "avg_rtt_ms",
+        "p2p_transfer_ratio",
+        "duplicate_chunk_count",
+        "signaling_overhead",
+        "mean_rtt_per_peer",
+        "chunks_served",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -107,7 +113,7 @@ MAX_CHUNK_RETRIES = 3        # total sends per chunk before giving up
 unacked_chunks = {}          # {(requester_address, seq): {"chunk_id": chunk_id, "time": float, "tries": int}}
 
 PEER_TIMEOUT = 3.0     # no heartbeat for this long = peer considered dead (about 6 missed rounds)
-INACTIVE_PEERS = set() # peers currently considered dead
+# INACTIVE_PEERS = set() # peers currently considered dead
 
 
 LOSS_WEIGHT = 4 # How packet loss affects the peer's score
@@ -126,6 +132,7 @@ MAX_PACKETS_PER_LOOP = 200
 def send_packet(msg_type, dest_address, sequence_num, payload=b"", flags=0, chunk_id=0):
     """ Builds a protocol packet and send it to the destiation address
         Returns true if packet was handed successfully to OS, else returns false"""
+    global SIGNALING_BYTES
 
     try:
         packet = create_packet(
@@ -137,7 +144,10 @@ def send_packet(msg_type, dest_address, sequence_num, payload=b"", flags=0, chun
             chunk_id= chunk_id
         )
 
-        client.sendto(packet, dest_address)  # Sending the UDP datagram to the destination address 
+        client.sendto(packet, dest_address)
+        print(f"[{time.time():.3f}] TX type={msg_type} seq={sequence_num} dst={dest_address} chunk={chunk_id} flags={flags} len={len(payload)}")
+        if msg_type in (CHUNK_BITMAP, PEER_HEARTBEAT):
+            SIGNALING_BYTES += len(packet)
         return True
 
     except (OSError, ValueError, TypeError) as error:
@@ -172,6 +182,8 @@ def receive_packet():
     except (ValueError, TypeError) as error:
         print(f"CLIENT {MY_PEER_ID}: ERROR: dropped invalid packet from {address}: {error}!!")
         return None
+
+    print(f"[{time.time():.3f}] RX type={msg_type} seq={sequence_num} src={address} peer={peer_id} chunk={chunk_id} flags={flags} len={len(payload)}")
 
     return (
         msg_type,
@@ -693,7 +705,7 @@ def retry_pending_requests():
 
 
 def process_received_chunk(received_seq, chunk_id, payload, address, sender_peer_id):
-    global DUPLICATE_CHUNKS
+    global CHUNK_DATA_BYTES
 
     # The map must exist before a chunk can be applied
     if MAP_DATA is None:
@@ -717,6 +729,7 @@ def process_received_chunk(received_seq, chunk_id, payload, address, sender_peer
     try:
         apply_chunk(MAP_DATA, payload, chunk_id)
         save_chunk(chunk_id, payload)        # disk and memory (LOCAL_CHUNKS)
+        CHUNK_DATA_BYTES += len(payload)
 
     except (ValueError, KeyError, OSError) as error:
         print(f"CLIENT {MY_PEER_ID}: ERROR bad Chunk {chunk_id}: {error}!!")
@@ -741,6 +754,7 @@ def process_received_chunk(received_seq, chunk_id, payload, address, sender_peer
 
 
 def send_chunk(chunk_id, address, received_seq):
+    global CHUNKS_SERVED
     # Look up the chunk in memory (None if peer doesn't have it)
     payload = LOCAL_CHUNKS.get(chunk_id)
 
@@ -757,6 +771,7 @@ def send_chunk(chunk_id, address, received_seq):
     )
 
     if sent:
+        CHUNKS_SERVED += 1  
         # Remember it until the requester sends an ACK
         unacked_chunks[(address, received_seq)] = {
             "chunk_id": chunk_id,
@@ -863,12 +878,12 @@ def verify_map():
 
 # Write the finished map to disk: map_peer_<id>.bin next to the script.
 def save_map():
-    filename = CHUNK_DIRECTORY / f"map_peer_{MY_PEER_ID}.bin"
+    filename = RUN_DIR / f"map_peer_{MY_PEER_ID}.bin"
 
     with open(filename, "wb") as file:
         file.write(MAP_DATA)
 
-    print(f"CLIENT {MY_PEER_ID}: Complete map saved to")
+    print(f"CLIENT {MY_PEER_ID}: Complete map saved to {filename}")
 
 
 # Announce MAP_COMPLETE to the server (state authority) and to every peer.
@@ -894,6 +909,7 @@ def check_peer_timeouts():
             continue
 
         INACTIVE_PEERS.add(peer_id)
+        PEER_BITMAPS.pop(peer_id, None)
         print(f"CLIENT {MY_PEER_ID}: Peer {peer_id} is inactive.")
 
         for seq in [s for s, r in pending_requests.items() if r["peer_id"] == peer_id]:
@@ -957,6 +973,11 @@ def handle_packet():
 
 
 def main():
+    start_time = time.perf_counter()
+    completion_time_ms = None
+    map_verified = False
+
+
     try:
         print(f"\nCLIENT {MY_PEER_ID}: Starting P2P client...")
 
@@ -1014,19 +1035,25 @@ def main():
             retransmit_unacked()
 
             # Check whether all chunks have been received
-            if MANIFEST is not None and len(LOCAL_CHUNKS) == len(MANIFEST["chunks"]):
+            # Verify & save map once when all chunks arrive
+            if not map_verified and MANIFEST is not None and len(LOCAL_CHUNKS) == len(MANIFEST["chunks"]):
                 if verify_map():
-                    # Announce completion repeatedly because UDP can lose packets
-                    if current_time - last_complete >= 2.0:
-                        send_map_complete()
-                        last_complete = current_time
-
-                    # Wait for server confirmation
-                    if ALL_CLIENTS_COMPLETE:
-                        print(f"CLIENT {MY_PEER_ID}: All peers completed the map!")
-                        break
+                    completion_time_ms = (time.perf_counter() - start_time) * 1000.0
+                    map_verified = True
+                    save_map()
+                    print(f"CLIENT {MY_PEER_ID}: Map verified in {completion_time_ms:.2f} ms.")
                 else:
                     print(f"CLIENT {MY_PEER_ID}: Map verification failed.")
+
+            # Announce completion until server confirms all peers finished
+            if map_verified:
+                if current_time - last_complete >= 0.5:
+                    send_map_complete()
+                    last_complete = current_time
+
+                if ALL_CLIENTS_COMPLETE:
+                    print(f"CLIENT {MY_PEER_ID}: All peers completed the map!")
+                    break
 
     except KeyboardInterrupt:
         print(f"\nCLIENT {MY_PEER_ID}: Shutting down...")
@@ -1035,6 +1062,35 @@ def main():
         print(f"CLIENT {MY_PEER_ID}: ERROR: {error}")
 
     finally:
+        elapsed_ms = (
+            completion_time_ms
+            if completion_time_ms is not None
+            else (time.perf_counter() - start_time) * 1000.0
+        )
+        total_chunks = len(MANIFEST["chunks"]) if MANIFEST is not None else 0
+        completion_pct = (len(LOCAL_CHUNKS) / total_chunks * 100.0) if total_chunks > 0 else 0.0
+
+        total_received = sum(len(ids) for ids in CHUNKS_FROM.values())
+        peer_received = sum(len(ids) for src, ids in CHUNKS_FROM.items() if src != "server")
+        p2p_transfer_ratio = (peer_received / total_received) if total_received > 0 else 0.0
+
+        duplicate_chunk_count = sum(DUPLICATES.values())
+        signaling_overhead = (SIGNALING_BYTES / CHUNK_DATA_BYTES) if CHUNK_DATA_BYTES > 0 else 0.0
+
+        valid_rtts_ms = [s["rtt"] * 1000.0 for s in PEER_STATS.values() if s["rtt"] is not None]
+        mean_rtt_per_peer = (sum(valid_rtts_ms) / len(valid_rtts_ms)) if valid_rtts_ms else 0.0
+
+        stats = {
+            "completion_time_ms": round(elapsed_ms, 2),
+            "completion_pct": round(completion_pct, 2),
+            "p2p_transfer_ratio": round(p2p_transfer_ratio, 4),
+            "duplicate_chunk_count": duplicate_chunk_count,
+            "signaling_overhead": round(signaling_overhead, 4),
+            "mean_rtt_per_peer": round(mean_rtt_per_peer, 2),
+            "chunks_served": CHUNKS_SERVED,
+        }
+        write_metrics_csv(MY_PEER_ID, stats)
+
         client.close()
         print(f"CLIENT {MY_PEER_ID}: Client stopped.")
 

@@ -147,7 +147,7 @@ if __name__ == "__main__":
                     response = create_packet(
                         message_type=CHUNK_DATA,
                         sequence_num=seq_num,
-                        peer_id=peer_id,
+                        peer_id=0,
                         flags=RETRANSMIT,
                         payload=get_chunk(index),
                         chunk_id=index
@@ -157,7 +157,7 @@ if __name__ == "__main__":
                     response = create_packet(
                         message_type=MANIFEST_DATA,
                         sequence_num=seq_num,
-                        peer_id=peer_id,
+                        peer_id=0,
                         flags=RETRANSMIT,
                         payload=payload,
                     )

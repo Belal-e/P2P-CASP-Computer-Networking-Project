@@ -150,8 +150,7 @@ results/<scenario>_<YYYYMMDD_HHMMSS>_seed<seed>/
 **Metrics CSV Schema (`client_<id>_metrics.csv`):**
 
 ```csv
-seed,client_id,completion_time_ms,completion_pct,retransmissions,signaling_bytes,avg_rtt_ms
-```
+seed,client_id,completion_time_ms,completion_pct,p2p_transfer_ratio,duplicate_chunk_count,signaling_overhead,mean_rtt_per_peer,chunks_served```
 
 ---
 

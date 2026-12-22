@@ -171,7 +171,7 @@ for p in (5001, 5002, 5003, 5004):
             local port=$((5000 + id))                              # Compute ports 5001, 5002, 5003, 5004
             # Launch client <id> on <port> in background and save all console output to client_<id>.log
             P2P_SEED="$seed" P2P_RUN_DIR="$run_dir" \
-                timeout "$RUN_TIMEOUT" python3 client.py "$id" "$port" \
+                timeout -s INT "$RUN_TIMEOUT" python3 -u client.py "$id" "$port" \
                 > "${run_dir}/client_${id}.log" 2>&1 &
             local c_pid=$!                                         # Capture this client's PID
             client_pids+=("$c_pid")                                # Append to local client array
