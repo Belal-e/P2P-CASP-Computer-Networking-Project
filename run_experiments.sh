@@ -211,4 +211,12 @@ for scenario in "${SCENARIOS[@]}"; do                              # Outer loop:
         run_trial "$scenario" "$((i + 1))" "${SEEDS[$i]}"          # Pass scenario, 1-based run #, and seed
     done
 done
+
+if [[ "$DRY_RUN" == false ]]; then
+    echo "Verifying Phase 2 results..."
+    python3 verify_phase2.py
+else
+    echo "Skipping Phase 2 verification in dry-run mode."
+fi
+
 echo "All runs finished. Artifacts saved in ./${RESULTS_ROOT}/"
