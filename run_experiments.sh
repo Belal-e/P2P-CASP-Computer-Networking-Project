@@ -28,7 +28,7 @@ SEEDS=(101 102 103 104 105)                         #5 fixed seeds -> 4 scenario
 PCAP_RUNS=2                                         #Record .pcap on first 2 runs/scenario -> 4 x 2 = 8 .pcaps
 RESULTS_ROOT="results"                              #Top-level folder where all timestamped run folders land
 RUN_TIMEOUT=60                                      # Max seconds per process so a frozen client cannot hang the suite
-CHURN_KILL_DELAY=2.0                                #Wait time (seconds) before hard-killing Client 2 in churn mode
+CHURN_KILL_DELAY=0.9                                #Wait time (seconds) before hard-killing Client 2 in churn mode
 
 ACTIVE_PIDS=()                                      #Tracks running Python PIDs so cleanup() can kill stragglers
 TCPDUMP_PID=""                                      #Tracks the background tcpdump PID so we can flush & close it cleanly

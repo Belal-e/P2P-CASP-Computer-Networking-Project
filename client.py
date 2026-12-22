@@ -602,8 +602,13 @@ def request_chunk_from_peer(peer_id, chunk_id):
     peer_address = PEERS[peer_id]
     sequence_num = get_sequence_num()
 
-    sent = send_packet(msg_type= CHUNK_REQ, dest_address=peer_address, sequence_num=sequence_num, chunk_id= chunk_id)
-
+    sent = send_packet(
+            msg_type=CHUNK_REQ,
+            dest_address=peer_address,
+            sequence_num=sequence_num,
+            flags=RETRANSMIT if chunk_id in TRIED_PEERS else 0,
+            chunk_id=chunk_id
+        )
     if not sent:
         return False
 
@@ -627,8 +632,13 @@ def request_chunk_from_server(chunk_id):
 
     sequence_num = get_sequence_num()
 
-    sent = send_packet(msg_type= CHUNK_REQ, dest_address=SERVER_ADDRESS, sequence_num=sequence_num, chunk_id= chunk_id)
-
+    sent = send_packet(
+            msg_type=CHUNK_REQ,
+            dest_address=SERVER_ADDRESS,
+            sequence_num=sequence_num,
+            flags=RETRANSMIT if chunk_id in TRIED_PEERS else 0,
+            chunk_id=chunk_id
+        )
     if not sent:
         return False
 
@@ -1022,7 +1032,7 @@ def main():
             retry_pending_requests()
 
             # Request missing chunks
-            if current_time - last_request >= 0.1:
+            if current_time - last_request >= 0.02:
                 request_missing_chunks()
                 last_request = current_time
 
@@ -1032,7 +1042,7 @@ def main():
                 last_bitmap = current_time
 
             # Retransmit chunks that haven't been acknowledged
-            retransmit_unacked()
+            # retransmit_unacked()
 
             # Check whether all chunks have been received
             # Verify & save map once when all chunks arrive

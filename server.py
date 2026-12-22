@@ -142,6 +142,9 @@ if __name__ == "__main__":
                 continue
 
             peer_id, seq_num, msg_type, index = ack_key
+            if msg_type == CHUNK_DATA:
+                del pending_acks[ack_key]
+                continue
             if not state['retransmitted']:
                 if msg_type == CHUNK_DATA:
                     response = create_packet(
