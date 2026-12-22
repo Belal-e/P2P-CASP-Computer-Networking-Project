@@ -7,6 +7,8 @@ import zlib
 import hashlib
 from pathlib import Path # To maintain hard disc
 from protocol import *
+from collections import deque
+
 
 #DATA EXTRACTION CODE //////////////////////////////////////////////
 import csv
@@ -93,7 +95,7 @@ PEER_BITMAPS = {}  # {peer_id: bitmap}
 LOCAL_CHUNKS = {}  # {chunk_id: chunk_data}
 INACTIVE_PEERS = set()  # Set of peer_ids that are considered inactive
 pending_init_sequences = {} # {sequence_num: time_sent}
-PEER_REFRESH_INTERVAL = 2.0  # Interval to refresh peer list
+PEER_REFRESH_INTERVAL = 1.0  # Interval to refresh peer list
 BITMAP_INTERVAL = 0.5  # Interval to send bitmap updates
 MIN_BITMAP_GAP = 0.1  # Minimum time gap between bitmap updates to the same peer
 INIT_RETRY_INTERVAL = 0.5  # Interval to retry sending INIT messages to peers
@@ -115,6 +117,10 @@ unacked_chunks = {}          # {(requester_address, seq): {"chunk_id": chunk_id,
 PEER_TIMEOUT = 3.0     # no heartbeat for this long = peer considered dead (about 6 missed rounds)
 # INACTIVE_PEERS = set() # peers currently considered dead
 
+# Peer retry backoff
+PEER_RETRY_BASE = 0.5
+PEER_RETRY_MAX = 4.0
+
 
 LOSS_WEIGHT = 4 # How packet loss affects the peer's score
 MAP_DATA = None
@@ -126,6 +132,50 @@ MAX_PACKETS_PER_LOOP = 200
 # Chunk globals (Ziad)
 
 
+# Fares: Any packet that arrives during send_init() or request_manifest() when receive_packet() is called
+# but is not the expected response is discarded.
+# These packets should not disappear
+DEFERRED_PACKETS = deque()
+
+# Fares
+def mark_peer_failed(chunk_id, peer_id):
+    now = time.monotonic()
+
+    failures = TRIED_PEERS.setdefault(chunk_id, {})
+
+    previous_retry = failures.get(peer_id)
+
+    if previous_retry is None:
+        delay = PEER_RETRY_BASE
+
+    else:
+        # Increase the backoff after repeated failures
+        previous_delay = max(
+            PEER_RETRY_BASE,
+            previous_retry - now
+        )
+
+        delay = min(
+            previous_delay * 2,
+            PEER_RETRY_MAX
+        )
+
+    # Small random jitter prevents synchronized retries
+    delay *= random.uniform(0.9, 1.1)
+
+    failures[peer_id] = now + min(delay, PEER_RETRY_MAX)
+
+    print(
+        f"CLIENT {MY_PEER_ID}: Peer {peer_id} failed for "
+        f"Chunk {chunk_id}. Retrying after {delay:.2f}s."
+    )
+
+def peer_retry_allowed(chunk_id, peer_id):
+    retry_time = TRIED_PEERS.get(
+        chunk_id, {}
+    ).get(peer_id, 0)
+
+    return time.monotonic() >= retry_time
 
 
 # Ziad: Basic sending packet function over UDP
@@ -270,6 +320,12 @@ def handle_heartbeat(received_packet):
     stats["acked"] += 1
     stats["rtt"] = rtt if stats["rtt"] is None else (1 - RTT_ALPHA) * stats["rtt"] + RTT_ALPHA * rtt
 
+# NOTE! (Fares)
+# There is one important server-side requirement for request_manifest():
+# The server must retransmit the manifest parts when it receives a repeated MANIFEST_REQ with the same sequence number.
+# It must also retain the original part count and use the same sequence number for every part of that manifest response.
+# Otherwise, client-side retries cannot recover missing parts.
+
 # Khaled
 def request_manifest():
     print(f"CLIENT {MY_PEER_ID}: Requesting Manifest from server...")
@@ -287,7 +343,7 @@ def request_manifest():
             time.sleep(0.05)
             continue
 
-        request_deadline = time.monotonic() + 0.5
+        request_deadline = time.monotonic() + REQUEST_TIMEOUT
 
         while time.monotonic() < request_deadline:
             packet = receive_packet()
@@ -306,10 +362,15 @@ def request_manifest():
             ) = packet
 
             if address != SERVER_ADDRESS:
+                DEFERRED_PACKETS.append(packet)
                 continue
             if message_type != MANIFEST_DATA:
+                DEFERRED_PACKETS.append(packet)
                 continue
             if received_sequence != current_sequence:
+                DEFERRED_PACKETS.append(packet)
+                continue
+            if flags & ACK:
                 continue
             if len(payload) < 4:
                 continue
@@ -382,9 +443,11 @@ def send_init():
     print(f"CLIENT {MY_PEER_ID}: Sending INIT ...")
     pending_init_sequences.clear()  # Clear previous pending sequences  
 
+    outstanding = set()
     for attempt in range(INIT_MAX_RETRIES):
         sequence = get_sequence_num()
         pending_init_sequences[sequence] = time.monotonic()  #records the sequence so we can only accept its = reply
+        outstanding.add(sequence)
 
         sent = send_packet(
             msg_type=INIT,
@@ -428,12 +491,22 @@ def send_init():
                 print(f"CLIENT {MY_PEER_ID}: Unexpected Sequence Number {received_sequence}. Ignoring.")
                 continue
 
-            pending_init_sequences.pop(sequence, None)  #Remove the sequence from pending since we got a response
-            update_peer_list(payload)  # Update the peer list with the received payload
-            print(f"CLIENT {MY_PEER_ID}: Initialization completed (attempt {attempt})")
-            return True # Exit the function after successfully receiving the peer list
+            # Fares: Only accept responses from the server
+            if address == SERVER_ADDRESS and (
+                message_type == PEER_LIST
+                and received_sequence in outstanding
+            ):
+                pending_init_sequences.pop(sequence, None)  #Remove the sequence from pending since we got a response
+                update_peer_list(payload)  # Update the peer list with the received payload
+                print(f"CLIENT {MY_PEER_ID}: Initialization completed (attempt {attempt})")
+                return True # Exit the function after successfully receiving the peer list
+
+            # Fares: Preserve packets belonging to other operations
+            DEFERRED_PACKETS.append(packet)
+
 
         pending_init_sequences.pop(sequence, None)  # Remove the sequence from pending if no response was received
+        outstanding.discard(sequence)
         print(f"CLIENT {MY_PEER_ID}: INIT attempt {attempt} timed out, retrying...")
 
     raise TimeoutError(f"CLIENT {MY_PEER_ID}: Failed to receive PEER_LIST after {INIT_MAX_RETRIES} attempts.")
@@ -602,13 +675,8 @@ def request_chunk_from_peer(peer_id, chunk_id):
     peer_address = PEERS[peer_id]
     sequence_num = get_sequence_num()
 
-    sent = send_packet(
-            msg_type=CHUNK_REQ,
-            dest_address=peer_address,
-            sequence_num=sequence_num,
-            flags=RETRANSMIT if chunk_id in TRIED_PEERS else 0,
-            chunk_id=chunk_id
-        )
+    sent = send_packet(msg_type= CHUNK_REQ, dest_address=peer_address, sequence_num=sequence_num, flags=RETRANSMIT if chunk_id in TRIED_PEERS else 0, chunk_id= chunk_id)
+
     if not sent:
         return False
 
@@ -632,13 +700,8 @@ def request_chunk_from_server(chunk_id):
 
     sequence_num = get_sequence_num()
 
-    sent = send_packet(
-            msg_type=CHUNK_REQ,
-            dest_address=SERVER_ADDRESS,
-            sequence_num=sequence_num,
-            flags=RETRANSMIT if chunk_id in TRIED_PEERS else 0,
-            chunk_id=chunk_id
-        )
+    sent = send_packet(msg_type= CHUNK_REQ, dest_address=SERVER_ADDRESS, sequence_num=sequence_num, flags=RETRANSMIT if chunk_id in TRIED_PEERS else 0, chunk_id= chunk_id)
+
     if not sent:
         return False
 
@@ -661,13 +724,15 @@ def request_chunk(chunk_id):
         return False
 
     #Peers that already failed to answer for this chunk are skipped
-    tried = TRIED_PEERS.get(chunk_id, set())
+    # tried = TRIED_PEERS.get(chunk_id, set())
 
     # Peers whose bitmap says they have the chunk
     candidate_peers = [
         peer_id for peer_id, chunks in PEER_BITMAPS.items()
-        if peer_id in PEERS and peer_id not in INACTIVE_PEERS
-        and peer_id not in tried and chunk_id in chunks
+        if peer_id in PEERS
+        and peer_id not in INACTIVE_PEERS
+        and chunk_id in chunks
+        and peer_retry_allowed(chunk_id, peer_id)
     ]
 
     # Lowest score (best RTT and loss) first
@@ -706,12 +771,18 @@ def retry_pending_requests():
         #Timed out: remove it so the chunk can be requested again
         del pending_requests[seq]
 
-        if request["peer_id"] is not None:
-            TRIED_PEERS.setdefault(request["chunk_id"], set()).add(request["peer_id"])
-            print(f"CLIENT {MY_PEER_ID}: Chunk {request['chunk_id']} request to "
-                  f"Peer {request['peer_id']} timed out.")
+        peer_id = request["peer_id"]
+        chunk_id = request["chunk_id"]
+
+        if peer_id is not None:
+            #TRIED_PEERS.setdefault(request["chunk_id"], set()).add(request["peer_id"])
+            mark_peer_failed(chunk_id, peer_id)
+            print(f"CLIENT {MY_PEER_ID}: "
+                f"Chunk {chunk_id} request to "
+                f"Peer {peer_id} timed out.")
         else:
-            print(f"CLIENT {MY_PEER_ID}: Chunk {request['chunk_id']} request to Server timed out.")
+            print(f"CLIENT {MY_PEER_ID}: "
+                f"Chunk {chunk_id} request to Server timed out.")
 
 
 def process_received_chunk(received_seq, chunk_id, payload, address, sender_peer_id):
@@ -930,7 +1001,11 @@ def handle_packet():
     global ALL_CLIENTS_COMPLETE
 
     for _ in range(MAX_PACKETS_PER_LOOP):
-        packet = receive_packet()
+
+        if DEFERRED_PACKETS:
+            packet = DEFERRED_PACKETS.popleft()
+        else:
+            packet = receive_packet()
 
         if packet is None:
             return
